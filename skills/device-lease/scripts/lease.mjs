@@ -8,6 +8,11 @@ export class LeaseError extends Error {
   constructor(code, message, details) { super(message); this.code = code; this.details = details; }
 }
 export function fail(code, message, details) { throw new LeaseError(code, message, details); }
+/** Maps any thrown error to a LeaseError code; shared by the device-lease and build-lock CLIs. */
+export const errorCode = error => error instanceof LeaseError ? error.code
+  : /database is (locked|busy)/i.test(error.message) ? 'DB_BUSY' : /not a database|malformed/i.test(error.message) ? 'CORRUPT_STATE' : 'STORAGE';
+/** The CLI exit status documented in --help for an error code. */
+export const exitFor = code => code === 'BUSY' ? 2 : code === 'DB_BUSY' ? 75 : code === 'LEASE_LOST' ? 3 : ['USAGE', 'CONFIG'].includes(code) ? 64 : 70;
 export function text(value, name, max = 2048) {
   if (typeof value !== 'string' || !value.trim() || value.length > max || /[\x00-\x1f\x7f]/.test(value)) {
     fail('USAGE', `${name} must be a nonempty string of at most ${max} characters without control characters.`);
@@ -55,6 +60,8 @@ const QUEUE_NOTE = 'Left the queue: ';
 // The holder whose lease a command removed; the CLI deletes its saved token file after the commit.
 const cleared = row => ({ device: row.device, owner: row.owner, tokenHash: row.token_hash });
 const minutes = ms => Math.floor(ms / 60_000);
+// Raised when a new holder or reclaimer clears a lease that ran out without a release.
+const expiredEvent = (device, previous, clearedBy, nextInLine) => ({ type: 'expired', device, previous, clearedBy, nextInLine });
 /** The instruction shown to a holder when others wait: by heartbeat and by the agent waiter hook. */
 export function waitingNotice({ device, owner }, queue) {
   return `Someone is waiting for ${device} (${queue.length} in line; next: ${queue[0].owner}, ${queue[0].purpose}). `
@@ -107,7 +114,8 @@ export class LeaseStore {
   transaction(action, trackClock = true) {
     this.db.exec('BEGIN IMMEDIATE');
     try {
-      if (trackClock) this.reconcileClock();
+      // Every tracked command sees the queue without lapsed waiters.
+      if (trackClock) { this.reconcileClock(); this.dropLapsedWaiters(this.operationNow); }
       // Keep a clock correction even if the requested action returns BUSY/LEASE_LOST.
       // Otherwise repeated failed claims would keep pushing recovery out by another TTL.
       this.db.exec('SAVEPOINT lease_action');
@@ -171,7 +179,6 @@ export class LeaseStore {
       // Fail closed on lock entries used by conflicting lease implementations, even if stale.
       this.assertNoLegacy();
       const now = this.now();
-      this.dropLapsedWaiters(now);
       const current = this.row(device);
       if (current && now < current.expires_at) {
         fail('BUSY', 'This device already has an active lease. Run request to queue for it.', { holder: publicLease(current), waiters: this.queue(device).length });
@@ -186,7 +193,7 @@ export class LeaseStore {
       const previous = publicLease(current) ?? null;
       return { state: 'reserved', lease: publicLease(this.row(device)), token, reclaimed: Boolean(current),
         previous, lastHandoff: this.lastHandoff(device),
-        events: previous ? [{ type: 'expired', device, previous, clearedBy: owner, nextInLine: null }] : [],
+        events: previous ? [expiredEvent(device, previous, owner, null)] : [],
         cleared: current ? cleared(current) : null };
     });
     if (result.queuedFor) fail('BUSY', `This device is queued for ${result.queuedFor.owner}.`, result);
@@ -207,7 +214,6 @@ export class LeaseStore {
       const now = this.now(), row = this.owned(device, token, now);
       this.db.prepare('UPDATE leases SET last_activity_at=?, expires_at=?, message=? WHERE device=?')
         .run(now, now + row.ttl_ms, message ?? row.message, device);
-      this.dropLapsedWaiters(now);
       const queue = this.queue(device);
       const notice = queue.length && waitingNotice(row, queue);
       return { state: 'heartbeat', lease: publicLease(this.row(device)), waiters: queue.length, ...(notice ? { notice } : {}) };
@@ -219,7 +225,6 @@ export class LeaseStore {
       const now = this.now(), row = this.owned(device, token, now);
       if (message) this.recordHandoff(device, row.owner, message, now);
       this.db.prepare('DELETE FROM leases WHERE device=?').run(device);
-      this.dropLapsedWaiters(now);
       const next = this.claimHead(device, now);
       const released = { device, owner: row.owner, message: message ?? null, nextInLine: next ? publicWaiter(next) : null };
       return { state: 'released', ...released, events: [{ type: 'released', ...released }], cleared: cleared(row) };
@@ -230,7 +235,6 @@ export class LeaseStore {
     return this.transaction(() => {
       this.assertNoLegacy();
       const now = this.now();
-      this.dropLapsedWaiters(now);
       const added = !this.db.prepare('SELECT 1 FROM waiters WHERE device=? AND owner=?').get(device, owner);
       this.db.prepare(`INSERT INTO waiters(device,owner,purpose,requested_at,expires_at) VALUES (?,?,?,?,?)
         ON CONFLICT(device,owner) DO UPDATE SET purpose=excluded.purpose, expires_at=excluded.expires_at`)
@@ -249,7 +253,6 @@ export class LeaseStore {
     return this.transaction(() => {
       this.assertNoLegacy();
       const now = this.now();
-      this.dropLapsedWaiters(now);
       const row = this.row(device);
       if (!row) return { state: 'free', device };
       const idleMs = now - row.last_activity_at, expired = now >= row.expires_at, waiters = this.queue(device).length;
@@ -260,7 +263,7 @@ export class LeaseStore {
       this.recordHandoff(device, owner, `Reclaimed from ${row.owner} (${expired ? 'expired' : `idle ${minutes(idleMs)} min`}): ${reason}`, now);
       this.db.prepare('DELETE FROM leases WHERE device=?').run(device);
       const next = this.claimHead(device, now), previous = publicLease(row), nextInLine = next ? publicWaiter(next) : null;
-      const event = expired ? { type: 'expired', device, previous, clearedBy: owner, nextInLine } : { type: 'reclaimed', device, by: owner, reason, previous, nextInLine };
+      const event = expired ? expiredEvent(device, previous, owner, nextInLine) : { type: 'reclaimed', device, by: owner, reason, previous, nextInLine };
       return { state: 'reclaimed', device, by: owner, expired, previous, reason, nextInLine, events: [event], cleared: cleared(row) };
     });
   }
@@ -277,7 +280,6 @@ export class LeaseStore {
     return this.transaction(() => {
       this.assertNoLegacy();
       const now = this.now();
-      this.dropLapsedWaiters(now);
       const rows = device ? [this.row(device)].filter(Boolean) : this.db.prepare('SELECT * FROM leases ORDER BY device').all();
       const queue = device ? this.queue(device) : this.db.prepare('SELECT * FROM waiters ORDER BY device, id').all();
       return { state: 'status', warnings: this.clockWarning ? [this.clockWarning] : [],

@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
-import { LeaseStore, PRIORITY_GRACE_MS, WAITER_TTL_MS } from '../skills/device-lease/scripts/lease.mjs';
+import { LeaseStore, DEFAULT_MAX_IDLE_MINUTES, MIN_RECLAIM_IDLE_MINUTES, PRIORITY_GRACE_MS, WAITER_TTL_MS } from '../skills/device-lease/scripts/lease.mjs';
 import { loadConfig, resolveDevice } from '../skills/device-lease/scripts/config.mjs';
 import { HOOK_EVENTS } from '../skills/device-lease/scripts/hooks.mjs';
 import { SESSION_VARS } from '../skills/device-lease/scripts/tokens.mjs';
@@ -370,13 +370,13 @@ test('reclaim needs an expired lease, or an idle holder with someone waiting', t
   assert.throws(() => store.reclaim({device:'phone',owner:'agent-b',reason:'idle'}), e => e.code === 'BUSY' && /Nobody is waiting/.test(e.message));
   store.request({device:'phone',owner:'agent-b',purpose:'login test'});
   store.heartbeat({device:'phone',token:a.token});
-  advance(5 * MINUTE - 1);
-  assert.throws(() => store.reclaim({device:'phone',owner:'agent-b',reason:'idle'}), e => e.code === 'BUSY' && /reclaim needs 5 idle minutes/.test(e.message));
+  advance(MIN_RECLAIM_IDLE_MINUTES * MINUTE - 1);
+  assert.throws(() => store.reclaim({device:'phone',owner:'agent-b',reason:'idle'}), e => e.code === 'BUSY' && e.message.includes(`reclaim needs ${MIN_RECLAIM_IDLE_MINUTES} idle minutes`));
   assert.throws(() => store.reclaim({device:'phone',owner:'agent-b',reason:'idle',ifIdleMinutes:1}), e => e.code === 'USAGE');
   advance(1);
   const reclaimed = store.reclaim({device:'phone',owner:'agent-b',reason:'holder idle between captures'});
   assert.equal(reclaimed.state, 'reclaimed'); assert.equal(reclaimed.expired, false); assert.equal(reclaimed.nextInLine.owner, 'agent-b');
-  assert.equal(store.history('phone')[0].message, 'Reclaimed from agent-a (idle 5 min): holder idle between captures');
+  assert.equal(store.history('phone')[0].message, `Reclaimed from agent-a (idle ${MIN_RECLAIM_IDLE_MINUTES} min): holder idle between captures`);
   assert.throws(() => store.heartbeat({device:'phone',token:a.token}), lost);
   assert.equal(store.reserve({device:'phone',owner:'agent-b',purpose:'login test'}).state, 'reserved');
 
@@ -398,7 +398,7 @@ test('token files let a holder heartbeat and release by owner label', {skip:proc
   assert.equal(run(['heartbeat','--device','phone','--token-file',tokenFile]).code, 0);
   assert.equal(run(['heartbeat','--device','phone','--owner','agent-b']).code, 64);
   assert.equal(run(['heartbeat','--device','phone'], {env:{...env, DEVICE_LEASE_OWNER:'agent-a'}}).code, 0);
-  assert.deepEqual(run(['doctor']).data.tokenBindings, [{device:'emulator-5554', owner:'agent-a', sessions:0, tokenFile}]);
+  assert.deepEqual(run(['doctor']).data.tokenBindings, [{device:'emulator-5554', owner:'agent-a', sessionVars:[], tokenFile}]);
   assert.equal(run(['heartbeat','--device','phone','--token-file',tokenFile,'--token-stdin'],{input:token}).data.code, 'USAGE');
   chmodSync(tokenFile, 0o644);
   assert.equal(run(['heartbeat','--device','phone','--owner','agent-a']).data.code, 'UNSAFE_ROOT');
@@ -409,14 +409,15 @@ test('token files let a holder heartbeat and release by owner label', {skip:proc
   assert.equal(run(['release','--device','phone','--owner','agent-a']).code, 64);
 });
 
-test('TTL is capped at 60 minutes unless the config raises the cap', t => {
+test('TTL is capped at DEFAULT_MAX_IDLE_MINUTES unless the config raises the cap', t => {
+  const over = String(DEFAULT_MAX_IDLE_MINUTES + 1), raised = DEFAULT_MAX_IDLE_MINUTES + 30;
   const {root, config, run} = fixture(t);
   const held = run(['reserve','--device','phone','--owner','agent-a','--purpose','short']);
-  assert.equal(run(['reserve','--device','tablet','--purpose','long','--idle-timeout-minutes','61']).code, 64);
-  assert.equal(run(['heartbeat','--device','phone','--owner','agent-a','--idle-timeout-minutes','90']).code, 0, 'the cap only applies to new leases');
+  assert.equal(run(['reserve','--device','tablet','--purpose','long','--idle-timeout-minutes',over]).code, 64);
+  assert.equal(run(['heartbeat','--device','phone','--owner','agent-a','--idle-timeout-minutes',String(raised)]).code, 0, 'the cap only applies to new leases');
   assert.equal(held.code, 0);
-  writeFileSync(config, JSON.stringify({root, maxIdleTimeoutMinutes: 120}));
-  assert.equal(run(['reserve','--device','phone','--purpose','long','--idle-timeout-minutes','90']).data.lease.ttlMs, 90 * MINUTE);
+  writeFileSync(config, JSON.stringify({root, maxIdleTimeoutMinutes: raised}));
+  assert.equal(run(['reserve','--device','phone','--purpose','long','--idle-timeout-minutes',String(raised)]).data.lease.ttlMs, raised * MINUTE);
   writeFileSync(config, JSON.stringify({root, hooks: {'on-reserve': 'true'}}));
   assert.equal(run(['status']).data.code, 'CONFIG');
 });
@@ -475,7 +476,11 @@ test('LeaseStore keeps the API build-lock relies on', t => {
   const lease = store.heartbeat({device:'machine-build-slot',token:claim.token}).lease;
   for (const key of ['owner','purpose','message','acquiredAt','lastActivityAt','expiresAt']) assert.ok(Object.hasOwn(lease, key), key);
   assert.equal(store.status('machine-build-slot').leases[0].state, 'reserved');
+  const place = store.request({device:'machine-build-slot',owner:'waiter',purpose:'suite'});
+  assert.equal(place.position, 1); assert.equal(place.waiters, 1);
   assert.equal(store.release({device:'machine-build-slot',token:claim.token,message:'done'}).state, 'released');
+  assert.throws(() => store.reserve({device:'machine-build-slot',owner:'other',purpose:'gradle'}), e => e.code === 'BUSY'
+    && ['owner','purpose','requestedAt','priorityUntil'].every(key => e.details.queuedFor[key] !== undefined) && e.details.queuedFor.owner === 'waiter');
 });
 
 test('waiter hook tells only the holding agent session that someone is waiting', t => {

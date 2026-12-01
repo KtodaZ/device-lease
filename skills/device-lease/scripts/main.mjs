@@ -3,7 +3,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { homedir } from 'node:os';
-import { LeaseStore, LeaseError, fail, DEFAULT_MAX_IDLE_MINUTES, MIN_RECLAIM_IDLE_MINUTES, PRIORITY_GRACE_MS, WAITER_TTL_MS } from './lease.mjs';
+import { LeaseStore, errorCode, exitFor, fail, DEFAULT_MAX_IDLE_MINUTES, MIN_RECLAIM_IDLE_MINUTES, PRIORITY_GRACE_MS, WAITER_TTL_MS } from './lease.mjs';
 import { absolute, loadConfig, resolveDevice } from './config.mjs';
 import { runHook } from './hooks.mjs';
 import { ownerTokenPath, readTokenFile, removeToken, saveToken, tokenBindings } from './tokens.mjs';
@@ -36,7 +36,7 @@ Common options:
   --token-stdin                 Read token from stdin (preferred for automation)
   --token <value>               Token in arguments (visible in process listings)
   --token-file <absolute-path>  Read token from a private file (reserve prints tokenFile)
-  --owner <label>               heartbeat/release: use the token file saved for this owner
+  --owner <label>               Your queue and lease label; heartbeat/release also read its saved token file
   --help                        Show usage
 
 Environment: DEVICE_LEASE_CONFIG, DEVICE_LEASE_ROOT,
@@ -114,7 +114,6 @@ function doctor(store, input, config) {
   if (legacyLocks.length) fail('LEGACY_STATE', 'Conflicting lock entries exist in the state root. Identify the other lease clients and resolve the conflict before continuing.', result);
   return result;
 }
-const exitFor = code => code === 'BUSY' ? 2 : code === 'DB_BUSY' ? 75 : code === 'LEASE_LOST' ? 3 : ['USAGE', 'CONFIG'].includes(code) ? 64 : 70;
 
 const tokenFlags = ['device', 'token', 'token-stdin', 'token-file', 'owner', 'message'];
 // One entry per command: accepted flags, required inputs (checked in order), and the store call.
@@ -174,7 +173,7 @@ async function main() {
   else console.log(JSON.stringify(result, null, 2));
 }
 main().catch(error => {
-  const code = error instanceof LeaseError ? error.code : /database is (locked|busy)/i.test(error.message) ? 'DB_BUSY' : /not a database|malformed/i.test(error.message) ? 'CORRUPT_STATE' : 'STORAGE';
+  const code = errorCode(error);
   const result = { ok: false, code, message: error.message, ...(error.details ? { details: error.details } : {}) };
   if (process.argv.includes('--json')) console.log(JSON.stringify(result));
   else console.error(`${code}: ${error.message}`);

@@ -47,7 +47,7 @@ node skills/device-lease/scripts/cli.mjs reclaim --device emulator-5554 --owner 
 
 ## Agent hooks
 
-`skills/device-lease/scripts/waiter-hook.mjs` is a Claude Code and Codex hook that tells the session holding a lease when someone is waiting, so it finishes its step and releases. `reserve` records hashes of the agent session IDs it finds in its environment (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `CODEX_SESSION_ID`) next to the token file; the hook compares them with the `session_id` it receives. It prints nothing for sessions without a lease or when nobody is waiting, and errors print a one-line note on stderr while still exiting 0, so it never blocks a turn. If the hook stays silent when it should not, run `doctor`: its `tokenBindings` show whether the lease was reserved from a session the hook can recognize (`sessions` above 0).
+`skills/device-lease/scripts/waiter-hook.mjs` is a Claude Code and Codex hook that tells the session holding a lease when someone is waiting, so it finishes its step and releases. `reserve` records hashes of the agent session IDs it finds in its environment (`CLAUDE_CODE_SESSION_ID`, `CODEX_THREAD_ID`, `CODEX_SESSION_ID`) next to the token file; the hook compares them with the `session_id` it receives. It prints nothing for sessions without a lease or when nobody is waiting, and errors print a one-line note on stderr while still exiting 0, so it never blocks a turn. If the hook stays silent when it should not, run `doctor`: its `tokenBindings` show whether the lease was reserved from a session the hook can recognize (`sessionVars` lists the variables it recorded).
 
 Claude Code, in `~/.claude/settings.json` (`PreToolUse` reaches agents mid-turn; `UserPromptSubmit` covers new prompts):
 

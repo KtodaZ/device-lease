@@ -21,7 +21,8 @@ export function saveToken(root, device, owner, token, env = process.env) {
   mkdirSync(tokenDir(root), { recursive: true, mode: 0o700 });
   const base = basePath(root, device, owner);
   writePrivate(`${base}.token`, token);
-  writePrivate(`${base}.json`, JSON.stringify({ device, owner, sessions: SESSION_VARS.map(name => env[name]).filter(Boolean).map(hash) }));
+  const sessions = Object.fromEntries(SESSION_VARS.filter(name => env[name]).map(name => [name, hash(env[name])]));
+  writePrivate(`${base}.json`, JSON.stringify({ device, owner, sessions }));
   return `${base}.token`;
 }
 
@@ -52,7 +53,8 @@ export function tokenBindings(root) {
   return names.filter(name => name.endsWith('.json')).flatMap(name => {
     try {
       const { device, owner, sessions } = JSON.parse(readFileSync(join(tokenDir(root), name), 'utf8'));
-      return [{ device, owner, sessions: sessions.length, sessionHashes: sessions, tokenFile: join(tokenDir(root), name.replace(/\.json$/, '.token')) }];
+      // Bindings name the session variable each hash came from, so doctor shows which agent runtime the hook will recognize.
+      return [{ device, owner, sessionVars: Object.keys(sessions), sessionHashes: Object.values(sessions), tokenFile: join(tokenDir(root), name.replace(/\.json$/, '.token')) }];
     } catch { return []; }
   });
 }
