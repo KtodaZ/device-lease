@@ -42,6 +42,24 @@ const publicLease = row => row && ({
   acquiredAt: row.acquired_at, lastActivityAt: row.last_activity_at,
   expiresAt: row.expires_at, ttlMs: row.ttl_ms,
 });
+const publicWaiter = row => ({
+  device: row.device, owner: row.owner, purpose: row.purpose,
+  requestedAt: row.requested_at, expiresAt: row.expires_at, priorityUntil: row.priority_until,
+});
+export const WAITER_TTL_MS = 30 * 60_000;
+// Keep the grace window longer than the polling interval SKILL.md tells waiters to use (every minute).
+export const PRIORITY_GRACE_MS = 2 * 60_000;
+export const MIN_RECLAIM_IDLE_MINUTES = 5;
+export const DEFAULT_MAX_IDLE_MINUTES = 60;
+const QUEUE_NOTE = 'Left the queue: ';
+// The holder whose lease a command removed; the CLI deletes its saved token file after the commit.
+const cleared = row => ({ device: row.device, owner: row.owner, tokenHash: row.token_hash });
+const minutes = ms => Math.floor(ms / 60_000);
+/** The instruction shown to a holder when others wait: by heartbeat and by the agent waiter hook. */
+export function waitingNotice({ device, owner }, queue) {
+  return `Someone is waiting for ${device} (${queue.length} in line; next: ${queue[0].owner}, ${queue[0].purpose}). `
+    + `Finish your current step, then release it with a handoff note (release --device ${device} --owner "${owner}" --message "..."), and request it again if you still need it.`;
+}
 
 export class LeaseStore {
   constructor({ root, idleTimeoutMinutes = 15, historyLimit = 20, clock = Date.now }) {
@@ -74,6 +92,12 @@ export class LeaseStore {
           );
           CREATE INDEX IF NOT EXISTS handoffs_device ON handoffs(device, id);
           CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+          -- Additive, so user_version stays 1 and older clients can still open the file.
+          CREATE TABLE IF NOT EXISTS waiters (
+            id INTEGER PRIMARY KEY, device TEXT NOT NULL, owner TEXT NOT NULL, purpose TEXT NOT NULL,
+            requested_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, priority_until INTEGER,
+            UNIQUE(device, owner)
+          );
           PRAGMA user_version=1;
         `);
       }, false);
@@ -106,6 +130,8 @@ export class LeaseStore {
     this.clockWarning = now < last ? 'Host clock moved backwards; remaining expiry was capped to one TTL on the corrected clock. Holders may renew or release.' : null;
     if (now < last) this.db.prepare(`UPDATE leases SET expires_at=
       CASE WHEN expires_at<=? THEN MIN(expires_at, ?) ELSE MIN(expires_at, ? + ttl_ms) END`).run(last, now, now);
+    // A waiter's grace window must not outlast a clock correction either, or it could hold a free device for hours.
+    if (now < last) this.db.prepare('UPDATE waiters SET expires_at=MIN(expires_at, ?), priority_until=MIN(priority_until, ?)').run(now + WAITER_TTL_MS, now + PRIORITY_GRACE_MS);
     this.db.prepare("INSERT INTO metadata VALUES ('last_clock', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(now);
     this.operationNow = now;
   }
@@ -115,21 +141,56 @@ export class LeaseStore {
     if (legacyLocks.length) fail('LEGACY_STATE', 'Conflicting lock entries exist in the state root. Identify the other lease clients and resolve the conflict before continuing.', { legacyLocks });
   }
   row(device) { return this.db.prepare('SELECT * FROM leases WHERE device=?').get(device); }
+  // Removes waiters whose request expired or whose grace window passed, noting each in the history.
+  dropLapsedWaiters(now) {
+    for (const waiter of this.db.prepare('SELECT * FROM waiters WHERE expires_at<=? OR priority_until<=?').all(now, now)) {
+      const missedTurn = waiter.priority_until !== null && waiter.priority_until <= now;
+      this.recordHandoff(waiter.device, waiter.owner, `${QUEUE_NOTE}${missedTurn ? 'did not reserve during its turn' : 'request expired'}`, now);
+      this.db.prepare('DELETE FROM waiters WHERE id=?').run(waiter.id);
+    }
+  }
+  queue(device) { return this.db.prepare('SELECT * FROM waiters WHERE device=? ORDER BY id').all(device); }
+  // Call only while the device is free: starts the first waiter's grace window, during which only it can reserve.
+  claimHead(device, now) {
+    const head = this.queue(device)[0];
+    if (head && head.priority_until === null) {
+      head.priority_until = now + PRIORITY_GRACE_MS;
+      this.db.prepare('UPDATE waiters SET priority_until=? WHERE id=?').run(head.priority_until, head.id);
+    }
+    return head;
+  }
+  recordHandoff(device, owner, message, now) {
+    if (this.historyLimit === 0) return;
+    this.db.prepare('INSERT INTO handoffs(device,owner,message,at) VALUES (?,?,?,?)').run(device, owner, message, now);
+    this.db.prepare('DELETE FROM handoffs WHERE device=? AND id NOT IN (SELECT id FROM handoffs WHERE device=? ORDER BY id DESC LIMIT ?)').run(device, device, this.historyLimit);
+  }
   reserve({ device, owner = 'agent', purpose, idleTimeoutMinutes }) {
     text(device, 'device', 512); text(owner, 'owner', 256); text(purpose, 'purpose');
     const ttl = idleTimeoutMinutes === undefined ? this.ttl : integer(idleTimeoutMinutes, 'idleTimeoutMinutes', 1, 1440) * 60_000;
-    return this.transaction(() => {
+    const result = this.transaction(() => {
       // Fail closed on lock entries used by conflicting lease implementations, even if stale.
       this.assertNoLegacy();
       const now = this.now();
+      this.dropLapsedWaiters(now);
       const current = this.row(device);
-      if (current && now < current.expires_at) fail('BUSY', 'This device already has an active lease.', { holder: publicLease(current) });
+      if (current && now < current.expires_at) {
+        fail('BUSY', 'This device already has an active lease. Run request to queue for it.', { holder: publicLease(current), waiters: this.queue(device).length });
+      }
+      // Returned rather than thrown so the head's grace window, once granted, is committed.
+      const head = this.claimHead(device, now);
+      if (head && head.owner !== owner) return { queuedFor: publicWaiter(head), waiters: this.queue(device).length };
+      this.db.prepare('DELETE FROM waiters WHERE device=? AND owner=?').run(device, owner);
       const token = randomBytes(32).toString('hex');
       this.db.prepare(`INSERT OR REPLACE INTO leases VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)`)
         .run(device, owner, digest(token), purpose, now, now, now + ttl, ttl);
+      const previous = publicLease(current) ?? null;
       return { state: 'reserved', lease: publicLease(this.row(device)), token, reclaimed: Boolean(current),
-        previous: publicLease(current) ?? null, lastHandoff: this.history(device, 1)[0] ?? null };
+        previous, lastHandoff: this.lastHandoff(device),
+        events: previous ? [{ type: 'expired', device, previous, clearedBy: owner, nextInLine: null }] : [],
+        cleared: current ? cleared(current) : null };
     });
+    if (result.queuedFor) fail('BUSY', `This device is queued for ${result.queuedFor.owner}.`, result);
+    return result;
   }
   owned(device, token, now) {
     text(device, 'device', 512); text(token, 'token', 256);
@@ -146,18 +207,67 @@ export class LeaseStore {
       const now = this.now(), row = this.owned(device, token, now);
       this.db.prepare('UPDATE leases SET last_activity_at=?, expires_at=?, message=? WHERE device=?')
         .run(now, now + row.ttl_ms, message ?? row.message, device);
-      return { state: 'heartbeat', lease: publicLease(this.row(device)) };
+      this.dropLapsedWaiters(now);
+      const queue = this.queue(device);
+      const notice = queue.length && waitingNotice(row, queue);
+      return { state: 'heartbeat', lease: publicLease(this.row(device)), waiters: queue.length, ...(notice ? { notice } : {}) };
     });
   }
   release({ device, token, message }) {
     if (message !== undefined) text(message, 'message');
     return this.transaction(() => {
       const now = this.now(), row = this.owned(device, token, now);
-      if (message && this.historyLimit > 0) this.db.prepare('INSERT INTO handoffs(device,owner,message,at) VALUES (?,?,?,?)').run(device, row.owner, message, now);
-      if (this.historyLimit > 0) this.db.prepare('DELETE FROM handoffs WHERE device=? AND id NOT IN (SELECT id FROM handoffs WHERE device=? ORDER BY id DESC LIMIT ?)').run(device, device, this.historyLimit);
+      if (message) this.recordHandoff(device, row.owner, message, now);
       this.db.prepare('DELETE FROM leases WHERE device=?').run(device);
-      return { state: 'released', device, message: message ?? null };
+      this.dropLapsedWaiters(now);
+      const next = this.claimHead(device, now);
+      const released = { device, owner: row.owner, message: message ?? null, nextInLine: next ? publicWaiter(next) : null };
+      return { state: 'released', ...released, events: [{ type: 'released', ...released }], cleared: cleared(row) };
     });
+  }
+  request({ device, owner, purpose }) {
+    text(device, 'device', 512); text(owner, 'owner', 256); text(purpose, 'purpose');
+    return this.transaction(() => {
+      this.assertNoLegacy();
+      const now = this.now();
+      this.dropLapsedWaiters(now);
+      const added = !this.db.prepare('SELECT 1 FROM waiters WHERE device=? AND owner=?').get(device, owner);
+      this.db.prepare(`INSERT INTO waiters(device,owner,purpose,requested_at,expires_at) VALUES (?,?,?,?,?)
+        ON CONFLICT(device,owner) DO UPDATE SET purpose=excluded.purpose, expires_at=excluded.expires_at`)
+        .run(device, owner, purpose, now, now + WAITER_TTL_MS);
+      const current = this.row(device), held = Boolean(current) && now < current.expires_at;
+      const head = held ? null : this.claimHead(device, now);
+      const queue = this.queue(device), mine = queue.find(waiter => waiter.owner === owner);
+      const position = queue.indexOf(mine) + 1, holder = held ? publicLease(current) : null, waiter = publicWaiter(mine);
+      return { state: head?.owner === owner ? 'your-turn' : 'queued', device, added, position, waiters: queue.length, holder, waiter,
+        events: added ? [{ type: 'waiter-added', device, waiter, position, holder }] : [] };
+    });
+  }
+  reclaim({ device, owner = 'agent', reason, ifIdleMinutes = MIN_RECLAIM_IDLE_MINUTES }) {
+    text(device, 'device', 512); text(owner, 'owner', 256); text(reason, 'reason');
+    const idleLimit = integer(ifIdleMinutes, 'if-idle-minutes', MIN_RECLAIM_IDLE_MINUTES, 1440);
+    return this.transaction(() => {
+      this.assertNoLegacy();
+      const now = this.now();
+      this.dropLapsedWaiters(now);
+      const row = this.row(device);
+      if (!row) return { state: 'free', device };
+      const idleMs = now - row.last_activity_at, expired = now >= row.expires_at, waiters = this.queue(device).length;
+      if (!expired && !(waiters && idleMs >= idleLimit * 60_000)) {
+        fail('BUSY', waiters ? `${row.owner} was active ${minutes(idleMs)} min ago; reclaim needs ${idleLimit} idle minutes.` : 'Nobody is waiting; run request first.',
+          { holder: publicLease(row), waiters });
+      }
+      this.recordHandoff(device, owner, `Reclaimed from ${row.owner} (${expired ? 'expired' : `idle ${minutes(idleMs)} min`}): ${reason}`, now);
+      this.db.prepare('DELETE FROM leases WHERE device=?').run(device);
+      const next = this.claimHead(device, now), previous = publicLease(row), nextInLine = next ? publicWaiter(next) : null;
+      const event = expired ? { type: 'expired', device, previous, clearedBy: owner, nextInLine } : { type: 'reclaimed', device, by: owner, reason, previous, nextInLine };
+      return { state: 'reclaimed', device, by: owner, expired, previous, reason, nextInLine, events: [event], cleared: cleared(row) };
+    });
+  }
+  // The latest note a holder or reclaimer left, skipping queue bookkeeping, so reserve shows the device's state.
+  lastHandoff(device) {
+    return this.db.prepare("SELECT device,owner,message,at FROM handoffs WHERE device=? AND message NOT LIKE ? ORDER BY id DESC LIMIT 1")
+      .get(device, `${QUEUE_NOTE}%`) ?? null;
   }
   history(device, limit = this.historyLimit || 20) {
     return this.db.prepare('SELECT device,owner,message,at FROM handoffs WHERE device=? ORDER BY id DESC LIMIT ?').all(device, limit);
@@ -167,8 +277,12 @@ export class LeaseStore {
     return this.transaction(() => {
       this.assertNoLegacy();
       const now = this.now();
+      this.dropLapsedWaiters(now);
       const rows = device ? [this.row(device)].filter(Boolean) : this.db.prepare('SELECT * FROM leases ORDER BY device').all();
-      return { state: 'status', warnings: this.clockWarning ? [this.clockWarning] : [], leases: rows.map(row => ({ ...publicLease(row), state: now >= row.expires_at ? 'expired' : 'reserved' })) };
+      const queue = device ? this.queue(device) : this.db.prepare('SELECT * FROM waiters ORDER BY device, id').all();
+      return { state: 'status', warnings: this.clockWarning ? [this.clockWarning] : [],
+        leases: rows.map(row => ({ ...publicLease(row), state: now >= row.expires_at ? 'expired' : 'reserved', waiters: queue.filter(waiter => waiter.device === row.device).length })),
+        queue: queue.map(publicWaiter) };
     });
   }
 }

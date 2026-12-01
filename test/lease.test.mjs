@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MIT
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, statSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, statSync, symlinkSync, existsSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
-import { LeaseStore } from '../skills/device-lease/scripts/lease.mjs';
+import { LeaseStore, PRIORITY_GRACE_MS, WAITER_TTL_MS } from '../skills/device-lease/scripts/lease.mjs';
 import { loadConfig, resolveDevice } from '../skills/device-lease/scripts/config.mjs';
+import { HOOK_EVENTS } from '../skills/device-lease/scripts/hooks.mjs';
+import { SESSION_VARS } from '../skills/device-lease/scripts/tokens.mjs';
 
 const cli = resolve('skills/device-lease/scripts/cli.mjs');
 function fixture(t, extra = {}) {
@@ -18,7 +20,7 @@ function fixture(t, extra = {}) {
   const root = join(base, 'state'), config = join(base, 'config.json');
   writeFileSync(config, JSON.stringify({root, devices: {phone: 'emulator-5554', otherAlias: 'emulator-5554'}, ...extra}));
   const env = {...process.env};
-  for (const key of Object.keys(env)) if (key.startsWith('DEVICE_LEASE_')) delete env[key];
+  for (const key of Object.keys(env)) if (key.startsWith('DEVICE_LEASE_') || SESSION_VARS.includes(key)) delete env[key];
   env.DEVICE_LEASE_CONFIG = config;
   const run = (args, options = {}) => {
     const child = spawnSync(process.execPath, [cli, ...args, '--json'], {env, encoding: 'utf8', ...options});
@@ -272,6 +274,8 @@ test('restricted SSH adapter allows only lease operations with fixed config', t 
   assert.equal(claim.code,0);
   assert.equal(run({command:'heartbeat',device:'phone'},claim.data.token).code,0);
   assert.equal(run({command:'release',device:'phone'},claim.data.token).code,0);
+  assert.equal(run({command:'request',device:'phone',owner:'ci-agent',purpose:'next run'}).data.state,'your-turn');
+  assert.equal(run({command:'reclaim',device:'phone',reason:'idle',root:'/tmp/bypass'}).code,64);
   assert.equal(run({command:'init'}).code,64);
   assert.equal(run({command:'status',root:'/tmp/bypass'}).code,64);
   assert.equal(run('status; rm -rf /').code,64);
@@ -295,4 +299,198 @@ test('init refuses overwrites and installed skill is self-contained', t => {
   assert.equal(spawnSync(process.execPath,[installer,'--target',target]).status,1);
   assert.ok(readFileSync(join(target,'SKILL.md'),'utf8').includes('name: device-lease'));
   assert.equal(spawnSync(process.execPath,[join(target,'scripts','cli.mjs'),'--help']).status,0);
+});
+
+const MINUTE = 60_000;
+
+test('wait queue: FIFO waiters, heartbeat notice, and a grace window for the first in line', t => {
+  const {store, advance} = storeFixture(t);
+  const a = store.reserve({device:'phone',owner:'agent-a',purpose:'capture'});
+  const other = store.reserve({device:'tablet',owner:'agent-x',purpose:'unrelated'});
+  assert.throws(() => store.reserve({device:'phone',owner:'agent-b',purpose:'next'}), e => e.code === 'BUSY' && e.details.waiters === 0);
+  assert.deepEqual([store.request({device:'phone',owner:'agent-b',purpose:'login test'}), store.request({device:'phone',owner:'agent-c',purpose:'smoke'})]
+    .map(r => [r.state, r.position, r.added]), [['queued',1,true],['queued',2,true]]);
+  assert.equal(store.request({device:'phone',owner:'agent-b',purpose:'login test'}).position, 1, 'rerequest keeps its place');
+
+  const beat = store.heartbeat({device:'phone',token:a.token});
+  assert.equal(beat.waiters, 2); assert.match(beat.notice, /Someone is waiting.*agent-b.*release/s);
+  assert.equal(store.heartbeat({device:'tablet',token:other.token}).waiters, 0);
+  const status = store.status();
+  assert.deepEqual(status.leases.map(l => [l.device, l.waiters]), [['phone',2],['tablet',0]]);
+  assert.deepEqual(status.queue.map(w => w.owner), ['agent-b','agent-c']);
+
+  const released = store.release({device:'phone',token:a.token,message:'done'});
+  assert.equal(released.nextInLine.owner, 'agent-b');
+  for (const owner of ['agent-c','agent-z']) {
+    assert.throws(() => store.reserve({device:'phone',owner,purpose:'jump'}), e => e.code === 'BUSY' && e.details.queuedFor.owner === 'agent-b');
+  }
+  advance(PRIORITY_GRACE_MS - 1);
+  const b = store.reserve({device:'phone',owner:'agent-b',purpose:'login test'});
+  assert.deepEqual(store.status('phone').queue.map(w => w.owner), ['agent-c']);
+
+  store.release({device:'phone',token:b.token});
+  advance(PRIORITY_GRACE_MS);
+  const z = store.reserve({device:'phone',owner:'agent-z',purpose:'c missed the window'});
+  assert.equal(z.state, 'reserved');
+  assert.deepEqual([z.lastHandoff.owner, z.lastHandoff.message], ['agent-a','done'], 'queue notes are not handoffs');
+  assert.deepEqual(store.status('phone').queue, []);
+  assert.deepEqual(store.history('phone', 1).map(h => [h.owner, h.message]), [['agent-c','Left the queue: did not reserve during its turn']]);
+});
+
+test('clock rollback caps a waiter grace window', t => {
+  const {store, advance} = storeFixture(t, {idleTimeoutMinutes: 240});
+  const a = store.reserve({device:'phone',owner:'agent-a',purpose:'capture'});
+  advance(3 * 60 * MINUTE);
+  store.request({device:'phone',owner:'agent-b',purpose:'next'});
+  assert.equal(store.release({device:'phone',token:a.token}).nextInLine.owner, 'agent-b');
+  advance(-3 * 60 * MINUTE);
+  assert.throws(() => store.reserve({device:'phone',owner:'agent-c',purpose:'jump'}), e => e.code === 'BUSY');
+  advance(PRIORITY_GRACE_MS);
+  assert.equal(store.reserve({device:'phone',owner:'agent-c',purpose:'after correction'}).state, 'reserved');
+});
+
+test('grace window starts when an expired lease is first observed, and waiters expire', t => {
+  const {store, advance} = storeFixture(t, {idleTimeoutMinutes: 1});
+  store.reserve({device:'phone',owner:'agent-a',purpose:'abandoned'});
+  store.request({device:'phone',owner:'agent-b',purpose:'next'});
+  advance(MINUTE);
+  assert.throws(() => store.reserve({device:'phone',owner:'agent-c',purpose:'jump'}), e => e.code === 'BUSY' && e.details.queuedFor.owner === 'agent-b');
+  advance(PRIORITY_GRACE_MS);
+  assert.equal(store.reserve({device:'phone',owner:'agent-c',purpose:'b gone'}).state, 'reserved');
+  store.request({device:'phone',owner:'agent-d',purpose:'later'});
+  advance(WAITER_TTL_MS);
+  assert.deepEqual(store.status('phone').queue, []);
+  assert.equal(store.history('phone', 1)[0].message, 'Left the queue: request expired');
+});
+
+test('reclaim needs an expired lease, or an idle holder with someone waiting', t => {
+  const {store, advance} = storeFixture(t);
+  const a = store.reserve({device:'phone',owner:'agent-a',purpose:'capture'});
+  advance(10 * MINUTE);
+  assert.throws(() => store.reclaim({device:'phone',owner:'agent-b',reason:'idle'}), e => e.code === 'BUSY' && /Nobody is waiting/.test(e.message));
+  store.request({device:'phone',owner:'agent-b',purpose:'login test'});
+  store.heartbeat({device:'phone',token:a.token});
+  advance(5 * MINUTE - 1);
+  assert.throws(() => store.reclaim({device:'phone',owner:'agent-b',reason:'idle'}), e => e.code === 'BUSY' && /reclaim needs 5 idle minutes/.test(e.message));
+  assert.throws(() => store.reclaim({device:'phone',owner:'agent-b',reason:'idle',ifIdleMinutes:1}), e => e.code === 'USAGE');
+  advance(1);
+  const reclaimed = store.reclaim({device:'phone',owner:'agent-b',reason:'holder idle between captures'});
+  assert.equal(reclaimed.state, 'reclaimed'); assert.equal(reclaimed.expired, false); assert.equal(reclaimed.nextInLine.owner, 'agent-b');
+  assert.equal(store.history('phone')[0].message, 'Reclaimed from agent-a (idle 5 min): holder idle between captures');
+  assert.throws(() => store.heartbeat({device:'phone',token:a.token}), lost);
+  assert.equal(store.reserve({device:'phone',owner:'agent-b',purpose:'login test'}).state, 'reserved');
+
+  const expiring = storeFixture(t, {idleTimeoutMinutes: 1});
+  expiring.store.reserve({device:'phone',owner:'agent-a',purpose:'abandoned'});
+  expiring.advance(MINUTE);
+  assert.equal(expiring.store.reclaim({device:'phone',owner:'agent-b',reason:'expired'}).expired, true);
+  assert.equal(expiring.store.reclaim({device:'phone',owner:'agent-b',reason:'again'}).state, 'free');
+});
+
+test('token files let a holder heartbeat and release by owner label', {skip:process.platform==='win32'}, t => {
+  const {run, root, env} = fixture(t);
+  const claim = run(['reserve','--device','phone','--owner','agent-a','--purpose','capture']);
+  const {tokenFile, token} = claim.data;
+  assert.ok(tokenFile.startsWith(join(root,'tokens')));
+  assert.equal(statSync(tokenFile).mode & 0o777, 0o600);
+  assert.equal(statSync(join(root,'tokens')).mode & 0o777, 0o700);
+  assert.equal(run(['heartbeat','--device','phone','--owner','agent-a']).code, 0);
+  assert.equal(run(['heartbeat','--device','phone','--token-file',tokenFile]).code, 0);
+  assert.equal(run(['heartbeat','--device','phone','--owner','agent-b']).code, 64);
+  assert.equal(run(['heartbeat','--device','phone'], {env:{...env, DEVICE_LEASE_OWNER:'agent-a'}}).code, 0);
+  assert.deepEqual(run(['doctor']).data.tokenBindings, [{device:'emulator-5554', owner:'agent-a', sessions:0, tokenFile}]);
+  assert.equal(run(['heartbeat','--device','phone','--token-file',tokenFile,'--token-stdin'],{input:token}).data.code, 'USAGE');
+  chmodSync(tokenFile, 0o644);
+  assert.equal(run(['heartbeat','--device','phone','--owner','agent-a']).data.code, 'UNSAFE_ROOT');
+  chmodSync(tokenFile, 0o600);
+  const released = run(['release','--device','phone','--owner','agent-a','--message','lost my shell; device at home screen']);
+  assert.equal(released.code, 0); assert.ok(!JSON.stringify(released.data).includes(token));
+  assert.ok(!existsSync(tokenFile));
+  assert.equal(run(['release','--device','phone','--owner','agent-a']).code, 64);
+});
+
+test('TTL is capped at 60 minutes unless the config raises the cap', t => {
+  const {root, config, run} = fixture(t);
+  const held = run(['reserve','--device','phone','--owner','agent-a','--purpose','short']);
+  assert.equal(run(['reserve','--device','tablet','--purpose','long','--idle-timeout-minutes','61']).code, 64);
+  assert.equal(run(['heartbeat','--device','phone','--owner','agent-a','--idle-timeout-minutes','90']).code, 0, 'the cap only applies to new leases');
+  assert.equal(held.code, 0);
+  writeFileSync(config, JSON.stringify({root, maxIdleTimeoutMinutes: 120}));
+  assert.equal(run(['reserve','--device','phone','--purpose','long','--idle-timeout-minutes','90']).data.lease.ttlMs, 90 * MINUTE);
+  writeFileSync(config, JSON.stringify({root, hooks: {'on-reserve': 'true'}}));
+  assert.equal(run(['status']).data.code, 'CONFIG');
+});
+
+test('event hooks get one JSON payload per event, without tokens, and failures never block lease changes', {timeout:30_000}, t => {
+  const {base, root, config, run, env} = fixture(t);
+  const log = join(base,'events.log'), recorder = join(base,'record.mjs');
+  writeFileSync(recorder, `import {appendFileSync} from 'node:fs'; let s=''; for await (const c of process.stdin) s+=c;
+    appendFileSync(process.argv[2], JSON.stringify({...JSON.parse(s), env: process.env.DEVICE_LEASE_EVENT, token: process.env.DEVICE_LEASE_TOKEN ?? null})+'\\n');`);
+  const record = `"${process.execPath}" "${recorder}" "${log}"`;
+  writeFileSync(config, JSON.stringify({root, idleTimeoutMinutes: 1, hooks: Object.fromEntries(HOOK_EVENTS.map(e => [e, record]))}));
+  const a = run(['reserve','--device','phone','--owner','agent-a','--purpose','capture']);
+  run(['request','--device','phone','--owner','agent-b','--purpose','next']);
+  run(['request','--device','phone','--owner','agent-b','--purpose','next']);
+  run(['release','--device','phone','--message','handoff'], {env:{...env, DEVICE_LEASE_TOKEN:a.data.token}});
+  const events = () => readFileSync(log,'utf8').trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(events().map(e => [e.event, e.env, e.token]), [['waiter-added','waiter-added',null],['released','released',null]]);
+  assert.equal(events()[0].waiter.owner, 'agent-b'); assert.equal(events()[1].nextInLine.owner, 'agent-b');
+  assert.ok(!readFileSync(log,'utf8').includes(a.data.token));
+
+  const store = new LeaseStore({root});
+  store.reserve({device:'tablet',owner:'agent-a',purpose:'idle holder'});
+  store.request({device:'tablet',owner:'agent-b',purpose:'next'});
+  store.db.prepare('UPDATE leases SET last_activity_at=last_activity_at-?').run(10 * MINUTE);
+  store.reserve({device:'watch',owner:'agent-a',purpose:'abandoned'});
+  store.db.prepare('UPDATE leases SET expires_at=0 WHERE device=?').run('watch');
+  store.reserve({device:'tv',owner:'agent-a',purpose:'abandoned'});
+  store.db.prepare('UPDATE leases SET expires_at=0 WHERE device=?').run('tv');
+  store.close();
+  run(['reclaim','--device','tablet','--owner','agent-b','--reason','holder idle']);
+  run(['reserve','--device','watch','--owner','agent-c','--purpose','fresh']);
+  run(['reclaim','--device','tv','--owner','agent-c','--reason','expired']);
+  const later = events().slice(2);
+  assert.deepEqual(later.map(e => [e.event, e.previous.owner]), [['reclaimed','agent-a'],['expired','agent-a'],['expired','agent-a']]);
+  assert.deepEqual(later.map(e => e.clearedBy ?? e.by), ['agent-b','agent-c','agent-c']);
+  assert.deepEqual(new Set(events().map(e => e.event)), new Set(HOOK_EVENTS));
+
+  writeFileSync(config, JSON.stringify({root, hookTimeoutSeconds: 1, hooks: {
+    'waiter-added': `"${process.execPath}" -e "process.exit(1)"`,
+    'released': `"${process.execPath}" -e "setTimeout(() => {}, 30000)"`,
+  }}));
+  const b = run(['reserve','--device','camera','--owner','agent-a','--purpose','capture']);
+  const failing = run(['request','--device','camera','--owner','agent-c','--purpose','next']);
+  assert.equal(failing.code, 0); assert.match(failing.stderr, /waiter-added hook failed \(exit 1\)/);
+  const started = Date.now();
+  const slow = run(['release','--device','camera','--token-stdin'], {input:b.data.token});
+  assert.equal(slow.code, 0); assert.match(slow.stderr, /released hook failed/); assert.ok(Date.now() - started < 15_000);
+});
+
+test('LeaseStore keeps the API build-lock relies on', t => {
+  const {store} = storeFixture(t, {idleTimeoutMinutes: 10});
+  const claim = store.reserve({device:'machine-build-slot',owner:'thread',purpose:'xcodebuild'});
+  assert.equal(typeof claim.token, 'string'); assert.equal(claim.lease.owner, 'thread');
+  assert.throws(() => store.reserve({device:'machine-build-slot',owner:'other',purpose:'gradle'}),
+    e => e.code === 'BUSY' && e.details.holder.owner === 'thread' && e.details.holder.purpose === 'xcodebuild');
+  const lease = store.heartbeat({device:'machine-build-slot',token:claim.token}).lease;
+  for (const key of ['owner','purpose','message','acquiredAt','lastActivityAt','expiresAt']) assert.ok(Object.hasOwn(lease, key), key);
+  assert.equal(store.status('machine-build-slot').leases[0].state, 'reserved');
+  assert.equal(store.release({device:'machine-build-slot',token:claim.token,message:'done'}).state, 'released');
+});
+
+test('waiter hook tells only the holding agent session that someone is waiting', t => {
+  const {run, env} = fixture(t);
+  const hook = resolve('skills/device-lease/scripts/waiter-hook.mjs');
+  const ask = (sessionId) => spawnSync(process.execPath, [hook], {env, encoding:'utf8',
+    input: JSON.stringify({session_id: sessionId, hook_event_name: 'PreToolUse'})}).stdout;
+  run(['reserve','--device','phone','--owner','agent-a','--purpose','capture'], {env:{...env, CLAUDE_CODE_SESSION_ID:'session-a'}});
+  assert.equal(ask('session-a'), '');
+  run(['request','--device','phone','--owner','agent-b','--purpose','login test'], {env:{...env, CODEX_THREAD_ID:'session-b'}});
+  const notice = JSON.parse(ask('session-a')).hookSpecificOutput;
+  assert.equal(notice.hookEventName, 'PreToolUse');
+  assert.match(notice.additionalContext, /^device-lease: Someone is waiting for emulator-5554 \(1 in line; next: agent-b, login test\).*release --device emulator-5554 --owner "agent-a"/s);
+  assert.equal(ask('session-b'), '');
+  run(['release','--device','phone','--owner','agent-a']);
+  assert.equal(ask('session-a'), '');
+  assert.equal(spawnSync(process.execPath, [hook], {env, encoding:'utf8', input:'not json'}).status, 0);
 });

@@ -23,15 +23,20 @@ One portable Agent Skill works with **Claude Code and Codex**. The bundled Node.
 
 ```text
 Agent A reserves the device → lease granted
-Agent B tries the same ID  → BUSY
-Agent A releases          → ready for the next agent
+Agent B tries the same ID  → BUSY, so B requests a place in line
+Agent A heartbeats        → "someone is waiting: release when your current step ends"
+Agent A releases          → B gets two minutes to reserve before anyone else
 ```
 
 | What you get | How it works |
 | --- | --- |
 | Shared device pools | Aliases resolve to canonical IDs; strict pools reject typos. |
-| Expiring leases | Heartbeats renew ownership; expired leases can be reclaimed. |
-| Private tokens | Only token hashes are stored, and status never reveals tokens. |
+| Expiring leases | Heartbeats renew ownership; the default TTL is 15 minutes, capped at 60 unless configured. |
+| Wait queue | Busy agents `request` a place in line; the holder hears about it on every heartbeat. |
+| Idle reclaim | While someone waits, a lease whose holder stopped heartbeating can be reclaimed, with the reason kept in history. |
+| Lost-token recovery | Tokens are saved to private files, so a holder can release by its owner label. |
+| Hooks | An agent hook nudges the holding Claude Code or Codex session; config hooks run your commands on queue events. |
+| Private tokens | The database stores only token hashes; tokens live in owner-only files, and status never reveals them. |
 | Useful handoffs | Leave the next agent a note about the device's state. |
 
 ## Install
@@ -76,8 +81,8 @@ Skill selection is advisory. For a team-wide rule, add the [standing instruction
 
 | Guide | What's inside |
 | --- | --- |
-| [CLI and skill setup](docs/usage.md) | Reserve, renew, release, token handling, PATH setup, and upgrades. |
-| [Configuration](docs/configuration.md) | Device aliases, strict pools, timeouts, history, and environment overrides. |
+| [CLI and skill setup](docs/usage.md) | Reserve, renew, queue, reclaim, release, token handling, agent hooks, PATH setup, and upgrades. |
+| [Configuration](docs/configuration.md) | Device aliases, strict pools, timeouts, history, event hooks, and environment overrides. |
 | [Remote hosts and VMs](docs/remote-hosts.md) | Shared-host setups and the restricted SSH adapter. |
 | [Safety and troubleshooting](docs/operations.md) | Expiry, clock recovery, storage limits, exit codes, and conflicting lease tools. |
 | [Contributing](docs/contributing.md) | Tests, validation, bug reports, and distribution. |
