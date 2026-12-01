@@ -7,7 +7,7 @@ import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
-import { LeaseStore, DEFAULT_MAX_IDLE_MINUTES, MIN_RECLAIM_IDLE_MINUTES, PRIORITY_GRACE_MS, WAITER_TTL_MS } from '../skills/device-lease/scripts/lease.mjs';
+import { LeaseStore, SCHEMA_VERSION, DEFAULT_MAX_IDLE_MINUTES, MIN_RECLAIM_IDLE_MINUTES, PRIORITY_GRACE_MS, WAITER_TTL_MS } from '../skills/device-lease/scripts/lease.mjs';
 import { loadConfig, resolveDevice } from '../skills/device-lease/scripts/config.mjs';
 import { HOOK_EVENTS } from '../skills/device-lease/scripts/hooks.mjs';
 import { SESSION_VARS } from '../skills/device-lease/scripts/tokens.mjs';
@@ -171,6 +171,23 @@ test('newer database schema is refused', t => {
   assert.equal(run(['status']).data.code,'SCHEMA_VERSION');
 });
 
+test('a pre-queue (version 1) database migrates in place, and pre-queue clients then refuse it', t => {
+  const {root,run}=fixture(t);
+  mkdirSync(root,{recursive:true,mode:0o700});
+  const db=new DatabaseSync(join(root,'leases.db'));
+  db.exec(`CREATE TABLE leases (device TEXT PRIMARY KEY, owner TEXT NOT NULL, token_hash TEXT NOT NULL, purpose TEXT NOT NULL, message TEXT,
+    acquired_at INTEGER NOT NULL, last_activity_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, ttl_ms INTEGER NOT NULL);
+    INSERT INTO leases VALUES ('emulator-5554','old-agent','x','kept',NULL,1,1,${Date.now() + 600_000},600000);
+    PRAGMA user_version=1;`);
+  db.close(); chmodSync(join(root,'leases.db'),0o600);
+  assert.equal(run(['status','--device','phone']).data.leases[0].owner,'old-agent');
+  assert.equal(run(['request','--device','phone','--owner','agent-b','--purpose','next']).data.position,1);
+  assert.equal(run(['doctor']).data.schemaVersion,SCHEMA_VERSION);
+  const check=new DatabaseSync(join(root,'leases.db'));
+  const version=check.prepare('PRAGMA user_version').get().user_version; check.close();
+  assert.ok(version > 1, 'pre-queue clients refuse files with user_version above 1');
+});
+
 test('private state permissions and unsafe roots', {skip:process.platform==='win32'}, t => {
   const {root,base}=fixture(t); const store=new LeaseStore({root}); store.close();
   assert.equal(statSync(root).mode & 0o777,0o700);
@@ -275,6 +292,7 @@ test('restricted SSH adapter allows only lease operations with fixed config', t 
   assert.equal(run({command:'heartbeat',device:'phone'},claim.data.token).code,0);
   assert.equal(run({command:'release',device:'phone'},claim.data.token).code,0);
   assert.equal(run({command:'request',device:'phone',owner:'ci-agent',purpose:'next run'}).data.state,'your-turn');
+  assert.equal(run({command:'withdraw',device:'phone',owner:'ci-agent'}).data.removed,true);
   assert.equal(run({command:'reclaim',device:'phone',reason:'idle',root:'/tmp/bypass'}).code,64);
   assert.equal(run({command:'init'}).code,64);
   assert.equal(run({command:'status',root:'/tmp/bypass'}).code,64);
@@ -313,7 +331,8 @@ test('wait queue: FIFO waiters, heartbeat notice, and a grace window for the fir
   assert.equal(store.request({device:'phone',owner:'agent-b',purpose:'login test'}).position, 1, 'rerequest keeps its place');
 
   const beat = store.heartbeat({device:'phone',token:a.token});
-  assert.equal(beat.waiters, 2); assert.match(beat.notice, /Someone is waiting.*agent-b.*release/s);
+  assert.equal(beat.waiters, 2); assert.match(beat.notice, /Someone is waiting for phone \(2 in line; next: "agent-b"\)\. .*release/s);
+  assert.ok(!beat.notice.includes('login test'), 'waiter-written purpose stays out of the notice');
   assert.equal(store.heartbeat({device:'tablet',token:other.token}).waiters, 0);
   const status = store.status();
   assert.deepEqual(status.leases.map(l => [l.device, l.waiters]), [['phone',2],['tablet',0]]);
@@ -493,9 +512,38 @@ test('waiter hook tells only the holding agent session that someone is waiting',
   run(['request','--device','phone','--owner','agent-b','--purpose','login test'], {env:{...env, CODEX_THREAD_ID:'session-b'}});
   const notice = JSON.parse(ask('session-a')).hookSpecificOutput;
   assert.equal(notice.hookEventName, 'PreToolUse');
-  assert.match(notice.additionalContext, /^device-lease: Someone is waiting for emulator-5554 \(1 in line; next: agent-b, login test\).*release --device emulator-5554 --owner "agent-a"/s);
+  assert.match(notice.additionalContext, /^device-lease: Someone is waiting for emulator-5554 \(1 in line; next: "agent-b"\)\..*release --device emulator-5554 --owner "agent-a"/s);
   assert.equal(ask('session-b'), '');
   run(['release','--device','phone','--owner','agent-a']);
   assert.equal(ask('session-a'), '');
   assert.equal(spawnSync(process.execPath, [hook], {env, encoding:'utf8', input:'not json'}).status, 0);
+});
+
+test('withdraw leaves the queue and passes a grace window to the next waiter', t => {
+  const {store} = storeFixture(t);
+  const a = store.reserve({device:'phone',owner:'agent-a',purpose:'capture'});
+  store.request({device:'phone',owner:'agent-b',purpose:'gave up'});
+  store.request({device:'phone',owner:'agent-c',purpose:'still waiting'});
+  assert.equal(store.withdraw({device:'phone',owner:'agent-z'}).removed, false);
+  store.release({device:'phone',token:a.token});
+  const left = store.withdraw({device:'phone',owner:'agent-b'});
+  assert.deepEqual([left.removed, left.nextInLine.owner], [true, 'agent-c']);
+  assert.ok(left.nextInLine.priorityUntil, 'the next waiter gets the grace window at once');
+  assert.throws(() => store.reserve({device:'phone',owner:'agent-z',purpose:'jump'}), e => e.code === 'BUSY' && e.details.queuedFor.owner === 'agent-c');
+  assert.equal(store.history('phone', 1)[0].message, 'Left the queue: withdrew');
+  assert.equal(store.reserve({device:'phone',owner:'agent-c',purpose:'still waiting'}).state, 'reserved');
+});
+
+test('peek reads without a write lock and skips lapsed waiters', t => {
+  const {store, root, advance} = storeFixture(t);
+  store.reserve({device:'phone',owner:'agent-a',purpose:'capture'});
+  store.request({device:'phone',owner:'agent-b',purpose:'next'});
+  const writer = new DatabaseSync(join(root,'leases.db'));
+  t.after(() => writer.close());
+  writer.exec('BEGIN IMMEDIATE');
+  const view = store.peek('phone');
+  assert.deepEqual([view.lease.owner, view.queue.map(w => w.owner)], ['agent-a', ['agent-b']]);
+  writer.exec('ROLLBACK');
+  advance(WAITER_TTL_MS);
+  assert.deepEqual(store.peek('phone').queue, []);
 });

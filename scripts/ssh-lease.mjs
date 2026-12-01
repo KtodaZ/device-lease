@@ -12,7 +12,7 @@ try {
   if (raw.length > 8192) throw new Error('Request is too large.');
   const request = JSON.parse(raw);
   if (!request || typeof request !== 'object' || Array.isArray(request)) throw new Error('Request must be a JSON object.');
-  const commands = {reserve:['device','purpose','owner'],heartbeat:['device','message'],release:['device','message'],request:['device','owner','purpose'],reclaim:['device','owner','reason','if-idle-minutes'],status:['device'],history:['device'],doctor:[]};
+  const commands = {reserve:['device','purpose','owner'],heartbeat:['device','message'],release:['device','message'],request:['device','owner','purpose'],withdraw:['device','owner'],reclaim:['device','owner','reason','if-idle-minutes'],status:['device'],history:['device'],doctor:[]};
   if (!Object.hasOwn(commands, request.command)) throw new Error('Unsupported lease command.');
   const argv = [fileURLToPath(new URL('../skills/device-lease/scripts/cli.mjs',import.meta.url)),request.command,`--config=${args[1]}`,'--json'];
   for (const [key,value] of Object.entries(request)) {

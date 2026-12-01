@@ -51,6 +51,8 @@ const publicWaiter = row => ({
   device: row.device, owner: row.owner, purpose: row.purpose,
   requestedAt: row.requested_at, expiresAt: row.expires_at, priorityUntil: row.priority_until,
 });
+// Version 2 added the wait queue. Clients older than it reject the file (user_version > 1) instead of reserving past the queue.
+export const SCHEMA_VERSION = 2;
 export const WAITER_TTL_MS = 30 * 60_000;
 // Keep the grace window longer than the polling interval SKILL.md tells waiters to use (every minute).
 export const PRIORITY_GRACE_MS = 2 * 60_000;
@@ -64,7 +66,8 @@ const minutes = ms => Math.floor(ms / 60_000);
 const expiredEvent = (device, previous, clearedBy, nextInLine) => ({ type: 'expired', device, previous, clearedBy, nextInLine });
 /** The instruction shown to a holder when others wait: by heartbeat and by the agent waiter hook. */
 export function waitingNotice({ device, owner }, queue) {
-  return `Someone is waiting for ${device} (${queue.length} in line; next: ${queue[0].owner}, ${queue[0].purpose}). `
+  // Only the waiter's label, quoted: this text reaches the holding agent's context, so it carries no waiter-written prose.
+  return `Someone is waiting for ${device} (${queue.length} in line; next: ${JSON.stringify(queue[0].owner)}). `
     + `Finish your current step, then release it with a handoff note (release --device ${device} --owner "${owner}" --message "..."), and request it again if you still need it.`;
 }
 
@@ -84,9 +87,11 @@ export class LeaseStore {
     this.db = new DatabaseSync(path);
     try {
       this.db.exec('PRAGMA busy_timeout=5000; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;');
-      this.transaction(() => {
+      // Migrate only when needed, so opening an up-to-date database (as the waiter hook does on every tool call) takes no write lock.
+      if (this.db.prepare('PRAGMA user_version').get().user_version !== SCHEMA_VERSION) this.transaction(() => {
         const version = this.db.prepare('PRAGMA user_version').get().user_version;
-        if (version > 1) fail('SCHEMA_VERSION', 'This database was created by a newer device-lease version. Upgrade the CLI.');
+        if (version > SCHEMA_VERSION) fail('SCHEMA_VERSION', 'This database was created by a newer device-lease version. Upgrade the CLI.');
+        // Versions 0 and 1 upgrade in place: every table is created if missing.
         this.db.exec(`
           CREATE TABLE IF NOT EXISTS leases (
             device TEXT PRIMARY KEY, owner TEXT NOT NULL, token_hash TEXT NOT NULL,
@@ -99,13 +104,12 @@ export class LeaseStore {
           );
           CREATE INDEX IF NOT EXISTS handoffs_device ON handoffs(device, id);
           CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
-          -- Additive, so user_version stays 1 and older clients can still open the file.
           CREATE TABLE IF NOT EXISTS waiters (
             id INTEGER PRIMARY KEY, device TEXT NOT NULL, owner TEXT NOT NULL, purpose TEXT NOT NULL,
             requested_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, priority_until INTEGER,
             UNIQUE(device, owner)
           );
-          PRAGMA user_version=1;
+          PRAGMA user_version=${SCHEMA_VERSION};
         `);
       }, false);
     } catch (error) { this.db.close(); throw error; }
@@ -247,6 +251,18 @@ export class LeaseStore {
         events: added ? [{ type: 'waiter-added', device, waiter, position, holder }] : [] };
     });
   }
+  withdraw({ device, owner }) {
+    text(device, 'device', 512); text(owner, 'owner', 256);
+    return this.transaction(() => {
+      const now = this.now();
+      const removed = this.db.prepare('DELETE FROM waiters WHERE device=? AND owner=?').run(device, owner).changes > 0;
+      if (removed) this.recordHandoff(device, owner, `${QUEUE_NOTE}withdrew`, now);
+      // If the withdrawn waiter held the free device's grace window, pass it to the next in line.
+      const current = this.row(device), held = Boolean(current) && now < current.expires_at;
+      const next = held ? null : this.claimHead(device, now);
+      return { state: 'withdrawn', device, owner, removed, nextInLine: next ? publicWaiter(next) : null };
+    });
+  }
   reclaim({ device, owner = 'agent', reason, ifIdleMinutes = MIN_RECLAIM_IDLE_MINUTES }) {
     text(device, 'device', 512); text(owner, 'owner', 256); text(reason, 'reason');
     const idleLimit = integer(ifIdleMinutes, 'if-idle-minutes', MIN_RECLAIM_IDLE_MINUTES, 1440);
@@ -274,6 +290,15 @@ export class LeaseStore {
   }
   history(device, limit = this.historyLimit || 20) {
     return this.db.prepare('SELECT device,owner,message,at FROM handoffs WHERE device=? ORDER BY id DESC LIMIT ?').all(device, limit);
+  }
+  /** Read-only view of one device for the waiter hook: takes no write lock and changes nothing, so lapsed rows are filtered, not removed. */
+  peek(device) {
+    this.db.exec('BEGIN');
+    try {
+      const now = this.clock(), row = this.row(device);
+      const queue = this.db.prepare('SELECT * FROM waiters WHERE device=? AND expires_at>? AND (priority_until IS NULL OR priority_until>?) ORDER BY id').all(device, now, now);
+      return { lease: row && now < row.expires_at ? publicLease(row) : null, queue };
+    } finally { this.db.exec('COMMIT'); }
   }
   status(device) {
     // Read the clock and rows from a single snapshot.

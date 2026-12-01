@@ -35,7 +35,7 @@ When `reserve` returns `BUSY`, join the queue instead of polling blindly:
 node skills/device-lease/scripts/cli.mjs request --device emulator-5554 --owner agent-b --purpose "Login test" --json
 ```
 
-The queue is first in, first out. Rerun `request` every minute: it keeps your place for 30 minutes and reports your `position`. While the device is held, every `heartbeat` from the holder reports `waiters` and a notice asking it to release when its current step ends. Once a `release`, `reclaim`, `reserve` or `request` sees the device free, the first waiter gets two minutes during which anyone else's `reserve` returns `BUSY` with `queuedFor`; `request` returns `state: "your-turn"` and the waiter should `reserve` right away. A waiter that misses its window drops out (noted in `history`) and the next one moves up.
+The queue is first in, first out. Rerun `request` every minute: it keeps your place for 30 minutes and reports your `position`. While the device is held, every `heartbeat` from the holder reports `waiters` and a notice asking it to release when its current step ends. Once a `release`, `reclaim`, `reserve` or `request` sees the device free, the first waiter gets two minutes during which anyone else's `reserve` returns `BUSY` with `queuedFor`; `request` returns `state: "your-turn"` and the waiter should `reserve` right away. A waiter that misses its window drops out (noted in `history`) and the next one moves up. If you stop needing the device, leave right away with `withdraw --device <ID> --owner <label>` so nobody waits out your window; if the device is free, the next waiter's window starts then.
 
 If the holder stops heartbeating while someone waits, it can be freed instead of waiting out a long TTL:
 

@@ -3,7 +3,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { homedir } from 'node:os';
-import { LeaseStore, errorCode, exitFor, fail, DEFAULT_MAX_IDLE_MINUTES, MIN_RECLAIM_IDLE_MINUTES, PRIORITY_GRACE_MS, WAITER_TTL_MS } from './lease.mjs';
+import { LeaseStore, errorCode, exitFor, fail, SCHEMA_VERSION, DEFAULT_MAX_IDLE_MINUTES, MIN_RECLAIM_IDLE_MINUTES, PRIORITY_GRACE_MS, WAITER_TTL_MS } from './lease.mjs';
 import { absolute, loadConfig, resolveDevice } from './config.mjs';
 import { runHook } from './hooks.mjs';
 import { ownerTokenPath, readTokenFile, removeToken, saveToken, tokenBindings } from './tokens.mjs';
@@ -21,6 +21,7 @@ Commands:
   request    --device <ID-or-alias> --owner <label> --purpose <text>
              Queue for a busy device; rerun to keep your place (${WAITER_TTL_MS / 60_000} minutes).
              The first waiter gets ${PRIORITY_GRACE_MS / 60_000} minutes to reserve a freed device.
+  withdraw   --device <ID-or-alias> --owner <label>   Leave the queue (when you no longer need the device)
   reclaim    --device <ID-or-alias> --reason <text> [--owner <label>]
              [--if-idle-minutes <${MIN_RECLAIM_IDLE_MINUTES}-1440>] Free a lease that expired, or whose
              holder has not heartbeated for that long while someone waits
@@ -96,11 +97,12 @@ function afterChange(result, { events = [], cleared }, config) {
     try { removeToken(config.root, cleared.device, cleared.owner, cleared.tokenHash); }
     catch (error) { warnings.push(`Could not remove ${cleared.owner}'s saved token (${error.message}).`); }
   }
-  for (const { type, ...payload } of events) runHook(config, type, payload);
+  // Save the new token before hooks run, so a slow or killed hook never leaves a lease without its token file.
   if (result.state === 'reserved') {
     try { result.tokenFile = saveToken(config.root, result.lease.device, result.lease.owner, result.token); }
     catch (error) { warnings.push(`Could not save a token file (${error.message}); keep the printed token.`); }
   }
+  for (const { type, ...payload } of events) runHook(config, type, payload);
   if (warnings.length) result.warnings = warnings;
 }
 function doctor(store, input, config) {
@@ -108,7 +110,7 @@ function doctor(store, input, config) {
   const integrity = store.db.prepare('PRAGMA quick_check').get().quick_check;
   if (integrity !== 'ok') fail('CORRUPT_STATE', 'SQLite integrity check failed; stop all clients before restoring state.');
   const legacyLocks = store.rootInfo.legacyLocks;
-  const result = { state: 'doctor', root: config.root, config: config.configPath, node: process.version, schemaVersion: 1, integrity, filesystemType: store.rootInfo.filesystemType,
+  const result = { state: 'doctor', root: config.root, config: config.configPath, node: process.version, schemaVersion: SCHEMA_VERSION, integrity, filesystemType: store.rootInfo.filesystemType,
     legacyLocks, tokenBindings: tokenBindings(config.root).map(({ sessionHashes, ...binding }) => binding),
     warnings: [...(store.clockWarning ? [store.clockWarning] : []), 'Filesystem-type rejection is Linux-only (plus Windows UNC rejection). Confirm that state is on a local, non-synced disk.', 'Leases are advisory; all clients must use this exact root and canonical IDs.'] };
   if (legacyLocks.length) fail('LEGACY_STATE', 'Conflicting lock entries exist in the state root. Identify the other lease clients and resolve the conflict before continuing.', result);
@@ -128,6 +130,7 @@ const commands = {
   heartbeat: { flags: tokenFlags, requires: ['device', 'token'], run: (store, input) => store.heartbeat(input) },
   release: { flags: tokenFlags, requires: ['device', 'token'], run: (store, input) => store.release(input) },
   request: { flags: ['device', 'owner', 'purpose'], requires: ['device', 'purpose', 'owner'], run: (store, input) => store.request(input) },
+  withdraw: { flags: ['device', 'owner'], requires: ['device', 'owner'], run: (store, input) => store.withdraw(input) },
   reclaim: { flags: ['device', 'owner', 'reason', 'if-idle-minutes'], requires: ['device', 'reason'], run: (store, input) => store.reclaim(input) },
   status: { flags: ['device'], run: (store, input) => store.status(input.device) },
   history: { flags: ['device'], requires: ['device'], run: (store, { device }) => ({ state: 'history', device, handoffs: store.history(device) }) },

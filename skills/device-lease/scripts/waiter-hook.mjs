@@ -18,8 +18,8 @@ try {
     const notices = [];
     try {
       for (const binding of held) {
-        const { leases: [lease], queue } = store.status(binding.device);
-        if (lease?.state === 'reserved' && lease.owner === binding.owner && queue.length) notices.push(`device-lease: ${waitingNotice(lease, queue)}`);
+        const { lease, queue } = store.peek(binding.device);
+        if (lease?.owner === binding.owner && queue.length) notices.push(`device-lease: ${waitingNotice(lease, queue)}`);
       }
     } finally { store.close(); }
     if (notices.length) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName, additionalContext: notices.join('\n') } }));
