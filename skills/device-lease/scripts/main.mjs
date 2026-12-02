@@ -15,7 +15,7 @@ Requires Node.js >=22.13. Local filesystem, one OS account, one state root.
 Commands:
   init       Write a starter config without overwriting an existing file
   doctor     Check state permissions, SQLite integrity, and conflicting locks
-  reserve    --device <canonical-ID-or-alias> --purpose <text> [--owner <label>]
+  reserve    --device <canonical-ID-or-alias> --owner <label> --purpose <text>
   heartbeat  --device <ID-or-alias> [--message <text>] + token
   release    --device <ID-or-alias> [--message <handoff>] + token
   request    --device <ID-or-alias> --owner <label> --purpose <text>
@@ -87,14 +87,16 @@ function ownerToken(config, device, owner) {
   try { holder = store.peek(device).holder; } finally { store.close(); }
   return readOwnerToken(config.root, device, owner, holder);
 }
-// Explicit token flags win, then --owner's saved token file, then DEVICE_LEASE_TOKEN, then DEVICE_LEASE_OWNER's token file.
+// Explicit token flags win, then --owner's saved token file (an explicit --owner never falls back to the environment,
+// so it can't act on another holder's lease), then DEVICE_LEASE_TOKEN, then DEVICE_LEASE_OWNER's token file.
 // A missing saved token is a usage error, not LEASE_LOST: the lease itself may still be valid.
 async function readToken(flags, config, device) {
   if (['token', 'token-stdin', 'token-file'].filter(key => flags[key] !== undefined).length > 1) fail('USAGE', 'Choose one of --token, --token-stdin, or --token-file.');
   if (flags.token !== undefined) return flags.token;
   if (flags['token-stdin']) return readStdinToken();
   if (flags['token-file'] !== undefined) return readTokenFile(absolute(flags['token-file'], 'token file')) ?? fail('USAGE', 'The token file does not exist.');
-  return ownerToken(config, device, flags.owner) ?? process.env.DEVICE_LEASE_TOKEN ?? ownerToken(config, device, process.env.DEVICE_LEASE_OWNER);
+  if (flags.owner !== undefined) return ownerToken(config, device, flags.owner);
+  return process.env.DEVICE_LEASE_TOKEN ?? ownerToken(config, device, process.env.DEVICE_LEASE_OWNER);
 }
 // Runs after the database is closed, so token files and hooks never hold the lease lock.
 // The lease change has committed, so file errors here become warnings rather than failures.
@@ -146,7 +148,7 @@ const commands = {
 };
 const missing = {
   device: '--device is required.', purpose: '--purpose is required.', reason: '--reason is required.',
-  owner: '--owner (or DEVICE_LEASE_OWNER) is required to hold your place in line.',
+  owner: '--owner (or DEVICE_LEASE_OWNER) is required: a label unique to you, used to find your saved token and your place in line.',
   token: 'No lease token found. Use --owner with the exact label you reserved with, --token-file, --token-stdin, DEVICE_LEASE_TOKEN, or --token.',
 };
 

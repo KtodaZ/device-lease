@@ -54,8 +54,8 @@ Claude Code, in `~/.claude/settings.json` (`PreToolUse` reaches agents mid-turn;
 ```json
 {
   "hooks": {
-    "PreToolUse": [{ "hooks": [{ "type": "command", "command": "node /absolute/path/device-lease/scripts/waiter-hook.mjs" }] }],
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "node /absolute/path/device-lease/scripts/waiter-hook.mjs" }] }]
+    "PreToolUse": [{ "hooks": [{ "type": "command", "command": "node /absolute/path/to/device-lease/skills/device-lease/scripts/waiter-hook.mjs" }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "node /absolute/path/to/device-lease/skills/device-lease/scripts/waiter-hook.mjs" }] }]
   }
 }
 ```

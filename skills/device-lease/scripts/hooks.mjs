@@ -23,8 +23,10 @@ function killTree(child) {
 export function runHook(config, event, payload) {
   const command = config.hooks[event];
   if (!command) return Promise.resolve();
-  const env = { ...process.env, DEVICE_LEASE_EVENT: event };
-  delete env.DEVICE_LEASE_TOKEN;
+  const env = { ...process.env };
+  // Windows env names are case-insensitive, but this copy is not: drop every spelling.
+  for (const key of Object.keys(env)) if (['DEVICE_LEASE_TOKEN', 'DEVICE_LEASE_EVENT'].includes(key.toUpperCase())) delete env[key];
+  env.DEVICE_LEASE_EVENT = event;
   return new Promise(resolve => {
     let timedOut = false;
     let settled = false;
@@ -57,9 +59,12 @@ export function runHook(config, event, payload) {
     child.on('error', error => finish(error.message));
     // 'exit' rather than 'close': a background process the hook started may hold stderr open after
     // the hook itself has finished, and the hook's result shouldn't wait for it.
+    // Give stderr a moment to drain so the hook's last lines aren't cut off.
     child.on('exit', (code, signal) => {
       if (timedOut) return;
-      finish(code === 0 ? null : signal ? `stopped by ${signal}` : `exit ${code}`);
+      const result = code === 0 ? null : signal ? `stopped by ${signal}` : `exit ${code}`;
+      const drained = setTimeout(() => finish(result), 200);
+      child.stderr.once('close', () => { clearTimeout(drained); finish(result); });
     });
     // A hook that ignores stdin may close it before we finish writing; that is not a failure.
     child.stdin.on('error', () => {});

@@ -140,8 +140,10 @@ export class LeaseStore {
     const now = this.clock();
     const last = this.db.prepare("SELECT value FROM metadata WHERE key='last_clock'").get()?.value ?? 0;
     this.clockWarning = now < last ? 'Host clock moved backwards; remaining expiry was capped to one TTL on the corrected clock. Holders may renew or release.' : null;
+    // Activity stamped in the future would otherwise block idle reclaim until the lease expires.
     if (now < last) this.db.prepare(`UPDATE leases SET expires_at=
-      CASE WHEN expires_at<=? THEN MIN(expires_at, ?) ELSE MIN(expires_at, ? + ttl_ms) END`).run(last, now, now);
+      CASE WHEN expires_at<=? THEN MIN(expires_at, ?) ELSE MIN(expires_at, ? + ttl_ms) END,
+      last_activity_at=MIN(last_activity_at, ?)`).run(last, now, now, now);
     // A waiter's grace window must not outlast a clock correction either, or it could hold a free device for hours.
     if (now < last) this.db.prepare('UPDATE waiters SET expires_at=MIN(expires_at, ?), priority_until=MIN(priority_until, ?)').run(now + WAITER_TTL_MS, now + PRIORITY_GRACE_MS);
     this.db.prepare("INSERT INTO metadata VALUES ('last_clock', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(now);
@@ -302,7 +304,7 @@ export class LeaseStore {
       const live = row && now < row.expires_at;
       // holder includes an expired lease, so a token lookup still finds it and heartbeat can report LEASE_LOST.
       return { lease: live ? publicLease(row) : null, tokenHash: live ? row.token_hash : null,
-        holder: row ? { owner: row.owner, tokenHash: row.token_hash } : null, queue };
+        holder: row ? { owner: row.owner, tokenHash: row.token_hash } : null, queue: queue.map(publicWaiter) };
     } finally { this.db.exec('COMMIT'); }
   }
   status(device) {

@@ -29,7 +29,7 @@ Precedence is **flag → environment → config → default**. No repository-loc
 | New lease TTL | `--idle-timeout-minutes` | `DEVICE_LEASE_IDLE_TIMEOUT_MINUTES` | 15 minutes |
 | TTL cap | Config only: `maxIdleTimeoutMinutes` | | 60 minutes |
 | Handoffs per device | `--history-limit` | `DEVICE_LEASE_HISTORY_LIMIT` | 20 |
-| Owner label | `--owner` | `DEVICE_LEASE_OWNER` | `agent` (required for `request`); on heartbeat/release it selects the saved token. Token lookup order: `--token`/`--token-stdin`/`--token-file`, then `--owner`'s file, then `DEVICE_LEASE_TOKEN`, then `DEVICE_LEASE_OWNER`'s file |
+| Owner label | `--owner` | `DEVICE_LEASE_OWNER` | None: required for `reserve`, `request` and `withdraw`; on heartbeat/release it selects the saved token. Token lookup order: `--token`/`--token-stdin`/`--token-file`, then `--owner`'s file (an explicit `--owner` stops here), then `DEVICE_LEASE_TOKEN`, then `DEVICE_LEASE_OWNER`'s file |
 | Token | `--token`, `--token-stdin`, `--token-file`, or `--owner` (saved token file) | `DEVICE_LEASE_TOKEN` | Required for heartbeat/release |
 | Event hooks | Config only: `hooks` | | None |
 | Hook timeout | Config only: `hookTimeoutSeconds` | | 5 seconds (1–60) |

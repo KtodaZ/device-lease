@@ -406,22 +406,25 @@ test('reclaim needs an expired lease, or an idle holder with someone waiting', t
   assert.equal(expiring.store.reclaim({device:'phone',owner:'agent-b',reason:'again'}).state, 'free');
 });
 
-test('token files let a holder heartbeat and release by owner label', {skip:process.platform==='win32'}, t => {
+test('token files let a holder heartbeat and release by owner label', t => {
+  const posix = process.platform !== 'win32';
   const {run, root, env} = fixture(t);
   const claim = run(['reserve','--device','phone','--owner','agent-a','--purpose','capture']);
   const {tokenFile, token} = claim.data;
   assert.ok(tokenFile.startsWith(join(root,'tokens')));
-  assert.equal(statSync(tokenFile).mode & 0o777, 0o600);
-  assert.equal(statSync(join(root,'tokens')).mode & 0o777, 0o700);
+  if (posix) assert.equal(statSync(tokenFile).mode & 0o777, 0o600);
+  if (posix) assert.equal(statSync(join(root,'tokens')).mode & 0o777, 0o700);
   assert.equal(run(['heartbeat','--device','phone','--owner','agent-a']).code, 0);
   assert.equal(run(['heartbeat','--device','phone','--token-file',tokenFile]).code, 0);
   assert.equal(run(['heartbeat','--device','phone','--owner','agent-b']).code, 64);
   assert.equal(run(['heartbeat','--device','phone'], {env:{...env, DEVICE_LEASE_OWNER:'agent-a'}}).code, 0);
   assert.deepEqual(run(['doctor']).data.tokenBindings, [{device:'emulator-5554', owner:'agent-a', sessionVars:[], tokenFile}]);
   assert.equal(run(['heartbeat','--device','phone','--token-file',tokenFile,'--token-stdin'],{input:token}).data.code, 'USAGE');
-  chmodSync(tokenFile, 0o644);
-  assert.equal(run(['heartbeat','--device','phone','--owner','agent-a']).data.code, 'UNSAFE_ROOT');
-  chmodSync(tokenFile, 0o600);
+  if (posix) {
+    chmodSync(tokenFile, 0o644);
+    assert.equal(run(['heartbeat','--device','phone','--owner','agent-a']).data.code, 'UNSAFE_ROOT');
+    chmodSync(tokenFile, 0o600);
+  }
   const released = run(['release','--device','phone','--owner','agent-a','--message','lost my shell; device at home screen']);
   assert.equal(released.code, 0); assert.ok(!JSON.stringify(released.data).includes(token));
   assert.ok(!existsSync(tokenFile));
@@ -563,7 +566,7 @@ test('a waiter whose request is about to expire still gets its full grace window
   assert.equal(store.reserve({device:'phone',owner:'agent-b',purpose:'next'}).lease.owner, 'agent-b');
 });
 
-test('owner-label token lookup refuses another agent session and survives a stale holder cleaning up', {skip:process.platform==='win32'}, t => {
+test('owner-label token lookup refuses another agent session and survives a stale holder cleaning up', t => {
   const {run, root, env} = fixture(t);
   const inSession = id => ({env:{...env, CLAUDE_CODE_SESSION_ID:id}});
   const first = run(['reserve','--device','phone','--owner','agent-a','--purpose','capture'], inSession('s1'));
@@ -593,4 +596,31 @@ test('a hook that leaves a background process running does not hold up the CLI',
   const released = run(['release','--device','camera','--token-stdin'], {input:claim.data.token});
   assert.equal(released.code, 0); assert.doesNotMatch(released.stderr, /hook failed/);
   assert.ok(Date.now() - started < 10_000, `took ${Date.now() - started}ms`);
+});
+
+test('an explicit --owner that holds nothing never falls back to the environment\'s token', t => {
+  const {run, env} = fixture(t);
+  const a = run(['reserve','--device','phone','--owner','agent-a','--purpose','capture']);
+  const withA = {env:{...env, DEVICE_LEASE_OWNER:'agent-a', DEVICE_LEASE_TOKEN:a.data.token}};
+  assert.equal(run(['release','--device','phone','--owner','agent-b'], withA).code, 64);
+  assert.equal(run(['status']).data.leases[0].owner, 'agent-a');
+  assert.equal(run(['release','--device','phone'], withA).code, 0, 'without --owner the environment still works');
+});
+
+test('after the clock moves back, an idle holder can still be reclaimed', t => {
+  const {store, advance} = storeFixture(t, {idleTimeoutMinutes: 60});
+  advance(365 * 24 * 60 * MINUTE);
+  store.reserve({device:'phone',owner:'agent-a',purpose:'stamped in the future'});
+  advance(-365 * 24 * 60 * MINUTE);
+  store.request({device:'phone',owner:'agent-b',purpose:'next'});
+  advance(MIN_RECLAIM_IDLE_MINUTES * MINUTE);
+  assert.equal(store.reclaim({device:'phone',owner:'agent-b',reason:'idle'}).previous.owner, 'agent-a');
+});
+
+test('peek formats its queue like every other waiter list', t => {
+  const {store} = storeFixture(t);
+  store.reserve({device:'phone',owner:'agent-a',purpose:'capture'});
+  store.request({device:'phone',owner:'agent-b',purpose:'next'});
+  const [waiter] = store.peek('phone').queue;
+  assert.equal(waiter.owner, 'agent-b'); assert.ok('requestedAt' in waiter && !('requested_at' in waiter));
 });

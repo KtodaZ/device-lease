@@ -20,6 +20,10 @@ function writePrivate(path, content) {
 /** Saves a new lease's token privately and returns the token file path. */
 export function saveToken(root, device, owner, token, env = process.env) {
   mkdirSync(tokenDir(root), { recursive: true, mode: 0o700 });
+  const dir = lstatSync(tokenDir(root));
+  if (!dir.isDirectory() || (process.platform !== 'win32' && ((dir.mode & 0o077) || dir.uid !== process.getuid()))) {
+    fail('UNSAFE_ROOT', 'The tokens folder must be a real private folder (mode 0700) owned by this OS user.');
+  }
   const tokenHash = hash(token), base = basePath(root, device, owner, tokenHash);
   writePrivate(`${base}.token`, token);
   writePrivate(`${base}.json`, JSON.stringify({ device, owner, sessions: currentSessions(env), tokenHash }));
