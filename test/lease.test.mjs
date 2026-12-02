@@ -539,12 +539,14 @@ test('peek reads without a write lock and skips lapsed waiters', t => {
   const {store, root, advance} = storeFixture(t);
   store.reserve({device:'phone',owner:'agent-a',purpose:'capture'});
   store.request({device:'phone',owner:'agent-b',purpose:'next'});
+  // Closed inside the test: Windows can't delete the fixture's folder while this handle is open.
   const writer = new DatabaseSync(join(root,'leases.db'));
-  t.after(() => writer.close());
-  writer.exec('BEGIN IMMEDIATE');
-  const view = store.peek('phone');
-  assert.deepEqual([view.lease.owner, view.queue.map(w => w.owner)], ['agent-a', ['agent-b']]);
-  writer.exec('ROLLBACK');
+  try {
+    writer.exec('BEGIN IMMEDIATE');
+    const view = store.peek('phone');
+    assert.deepEqual([view.lease.owner, view.queue.map(w => w.owner)], ['agent-a', ['agent-b']]);
+    writer.exec('ROLLBACK');
+  } finally { writer.close(); }
   advance(WAITER_TTL_MS);
   assert.deepEqual(store.peek('phone').queue, []);
 });
