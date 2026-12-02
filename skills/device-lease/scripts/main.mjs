@@ -91,7 +91,7 @@ async function readToken(flags, root, device) {
 }
 // Runs after the database is closed, so token files and hooks never hold the lease lock.
 // The lease change has committed, so file errors here become warnings rather than failures.
-function afterChange(result, { events = [], cleared }, config) {
+async function afterChange(result, { events = [], cleared }, config) {
   const warnings = [];
   if (cleared) {
     try { removeToken(config.root, cleared.device, cleared.owner, cleared.tokenHash); }
@@ -102,7 +102,8 @@ function afterChange(result, { events = [], cleared }, config) {
     try { result.tokenFile = saveToken(config.root, result.lease.device, result.lease.owner, result.token); }
     catch (error) { warnings.push(`Could not save a token file (${error.message}); keep the printed token.`); }
   }
-  for (const { type, ...payload } of events) runHook(config, type, payload);
+  // One at a time, in event order, so a hook sees events in the order the lease changed.
+  for (const { type, ...payload } of events) await runHook(config, type, payload);
   if (warnings.length) result.warnings = warnings;
 }
 function doctor(store, input, config) {
@@ -170,7 +171,7 @@ async function main() {
     try { result = spec.run(store, input, config); } finally { store.close(); }
     const { events, cleared, ...output } = result;
     result = output;
-    afterChange(result, { events, cleared }, config);
+    await afterChange(result, { events, cleared }, config);
   }
   if (flags.json) console.log(JSON.stringify({ ok: true, ...result }));
   else console.log(JSON.stringify(result, null, 2));

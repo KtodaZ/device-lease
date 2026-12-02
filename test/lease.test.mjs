@@ -476,7 +476,8 @@ test('event hooks get one JSON payload per event, without tokens, and failures n
 
   writeFileSync(config, JSON.stringify({root, hookTimeoutSeconds: 1, hooks: {
     'waiter-added': `"${process.execPath}" -e "process.exit(1)"`,
-    'released': `"${process.execPath}" -e "setTimeout(() => {}, 30000)"`,
+    // Two commands, so no shell can exec node in its place: a timeout must stop the whole tree.
+    'released': `"${process.execPath}" -e "setTimeout(() => {}, 30000)" && exit 0`,
   }}));
   const b = run(['reserve','--device','camera','--owner','agent-a','--purpose','capture']);
   const failing = run(['request','--device','camera','--owner','agent-c','--purpose','next']);
