@@ -11,7 +11,7 @@ The supported coordination boundary is **one host, one OS account, one local sta
 For already trusted shell access, an example command from a VM after installing the CLI on the device host:
 
 ```sh
-ssh device-host 'device-lease reserve --device emulator-5554 --purpose "UI verification" --json'
+ssh device-host 'device-lease reserve --device emulator-5554 --owner ci-agent --purpose "UI verification" --json'
 # Pipe the private token to the remote CLI through stdin to renew/release.
 ssh device-host device-lease heartbeat --device emulator-5554 --token-stdin --json
 ```
@@ -20,7 +20,7 @@ The heartbeat example expects token input through redirected stdin or a pipe; it
 
 ## Restricted SSH access
 
-An optional `scripts/ssh-lease.mjs` adapter accepts JSON requests through OpenSSH's `SSH_ORIGINAL_COMMAND`. It never evaluates remote shell text, permits only lease commands and their relevant fields, fixes the config on the host, and strips lease-setting environment overrides. Configure a nonempty device pool with `strictDevices:true` for this endpoint so clients cannot create arbitrary device rows. Heartbeat/release read their token from stdin. It cannot initialize config, change the root, or execute device-control commands.
+An optional `scripts/ssh-lease.mjs` adapter accepts JSON requests through OpenSSH's `SSH_ORIGINAL_COMMAND`. It never evaluates remote shell text, permits only lease commands and their relevant fields, fixes the config on the host, and strips lease-setting environment overrides. Configure a nonempty device pool with `strictDevices:true` for this endpoint so clients cannot create arbitrary device rows. Heartbeat/release read their token from stdin. `request`, `withdraw` and `reclaim` are also allowed. Token files are written on the host only; SSH clients keep using the token printed by `reserve`. It cannot initialize config, change the root, or execute device-control commands.
 
 A host administrator can provision a dedicated account, initialize its local config/state, and restrict each authorized key with an entry shaped like this (replace paths and the public key):
 
