@@ -11,7 +11,7 @@ The supported coordination boundary is **one host, one OS account, one local sta
 For already trusted shell access, an example command from a VM after installing the CLI on the device host:
 
 ```sh
-ssh device-host 'device-lease reserve --device emulator-5554 --purpose "UI verification" --json'
+ssh device-host 'device-lease reserve --device emulator-5554 --owner ci-agent --purpose "UI verification" --json'
 # Pipe the private token to the remote CLI through stdin to renew/release.
 ssh device-host device-lease heartbeat --device emulator-5554 --token-stdin --json
 ```

@@ -66,8 +66,8 @@ const minutes = ms => Math.floor(ms / 60_000);
 const expiredEvent = (device, previous, clearedBy, nextInLine) => ({ type: 'expired', device, previous, clearedBy, nextInLine });
 /** The instruction shown to a holder when others wait: by heartbeat and by the agent waiter hook. */
 export function waitingNotice({ device, owner }, queue) {
-  // Only the waiter's label, quoted: this text reaches the holding agent's context, so it carries no waiter-written prose.
-  return `Someone is waiting for ${device} (${queue.length} in line; next: ${JSON.stringify(queue[0].owner)}). `
+  // This text reaches the holding agent's context, so it carries nothing a waiter wrote (not even its label).
+  return `Someone is waiting for ${device} (${queue.length} in line). `
     + `Finish your current step, then release it with a handoff note (release --device ${device} --owner "${owner}" --message "..."), and request it again if you still need it.`;
 }
 
@@ -167,7 +167,9 @@ export class LeaseStore {
     const head = this.queue(device)[0];
     if (head && head.priority_until === null) {
       head.priority_until = now + PRIORITY_GRACE_MS;
-      this.db.prepare('UPDATE waiters SET priority_until=? WHERE id=?').run(head.priority_until, head.id);
+      // The waiter gets its whole turn even if its request was about to lapse.
+      head.expires_at = Math.max(head.expires_at, head.priority_until);
+      this.db.prepare('UPDATE waiters SET priority_until=?, expires_at=? WHERE id=?').run(head.priority_until, head.expires_at, head.id);
     }
     return head;
   }
@@ -297,7 +299,10 @@ export class LeaseStore {
     try {
       const now = this.clock(), row = this.row(device);
       const queue = this.db.prepare('SELECT * FROM waiters WHERE device=? AND expires_at>? AND (priority_until IS NULL OR priority_until>?) ORDER BY id').all(device, now, now);
-      return { lease: row && now < row.expires_at ? publicLease(row) : null, queue };
+      const live = row && now < row.expires_at;
+      // holder includes an expired lease, so a token lookup still finds it and heartbeat can report LEASE_LOST.
+      return { lease: live ? publicLease(row) : null, tokenHash: live ? row.token_hash : null,
+        holder: row ? { owner: row.owner, tokenHash: row.token_hash } : null, queue };
     } finally { this.db.exec('COMMIT'); }
   }
   status(device) {

@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { LeaseStore, errorCode, exitFor, fail, SCHEMA_VERSION, DEFAULT_MAX_IDLE_MINUTES, MIN_RECLAIM_IDLE_MINUTES, PRIORITY_GRACE_MS, WAITER_TTL_MS } from './lease.mjs';
 import { absolute, loadConfig, resolveDevice } from './config.mjs';
 import { runHook } from './hooks.mjs';
-import { ownerTokenPath, readTokenFile, removeToken, saveToken, tokenBindings } from './tokens.mjs';
+import { readOwnerToken, readTokenFile, removeToken, saveToken, tokenBindings } from './tokens.mjs';
 
 const usage = `device-lease — cooperative device leases on one host
 
@@ -79,15 +79,22 @@ async function readStdinToken() {
   }
   return input.trim();
 }
-const ownerToken = (root, device, owner) => owner === undefined ? undefined : readTokenFile(ownerTokenPath(root, device, owner));
+// Looks up the current lease in the database (read-only), then that lease's saved token if owner holds it.
+function ownerToken(config, device, owner) {
+  if (owner === undefined) return undefined;
+  const store = new LeaseStore(config);
+  let holder;
+  try { holder = store.peek(device).holder; } finally { store.close(); }
+  return readOwnerToken(config.root, device, owner, holder);
+}
 // Explicit token flags win, then --owner's saved token file, then DEVICE_LEASE_TOKEN, then DEVICE_LEASE_OWNER's token file.
 // A missing saved token is a usage error, not LEASE_LOST: the lease itself may still be valid.
-async function readToken(flags, root, device) {
+async function readToken(flags, config, device) {
   if (['token', 'token-stdin', 'token-file'].filter(key => flags[key] !== undefined).length > 1) fail('USAGE', 'Choose one of --token, --token-stdin, or --token-file.');
   if (flags.token !== undefined) return flags.token;
   if (flags['token-stdin']) return readStdinToken();
   if (flags['token-file'] !== undefined) return readTokenFile(absolute(flags['token-file'], 'token file')) ?? fail('USAGE', 'The token file does not exist.');
-  return ownerToken(root, device, flags.owner) ?? process.env.DEVICE_LEASE_TOKEN ?? ownerToken(root, device, process.env.DEVICE_LEASE_OWNER);
+  return ownerToken(config, device, flags.owner) ?? process.env.DEVICE_LEASE_TOKEN ?? ownerToken(config, device, process.env.DEVICE_LEASE_OWNER);
 }
 // Runs after the database is closed, so token files and hooks never hold the lease lock.
 // The lease change has committed, so file errors here become warnings rather than failures.
@@ -112,7 +119,7 @@ function doctor(store, input, config) {
   if (integrity !== 'ok') fail('CORRUPT_STATE', 'SQLite integrity check failed; stop all clients before restoring state.');
   const legacyLocks = store.rootInfo.legacyLocks;
   const result = { state: 'doctor', root: config.root, config: config.configPath, node: process.version, schemaVersion: SCHEMA_VERSION, integrity, filesystemType: store.rootInfo.filesystemType,
-    legacyLocks, tokenBindings: tokenBindings(config.root).map(({ sessionHashes, ...binding }) => binding),
+    legacyLocks, tokenBindings: tokenBindings(config.root).map(({ sessionHashes, tokenHash, ...binding }) => binding),
     warnings: [...(store.clockWarning ? [store.clockWarning] : []), 'Filesystem-type rejection is Linux-only (plus Windows UNC rejection). Confirm that state is on a local, non-synced disk.', 'Leases are advisory; all clients must use this exact root and canonical IDs.'] };
   if (legacyLocks.length) fail('LEGACY_STATE', 'Conflicting lock entries exist in the state root. Identify the other lease clients and resolve the conflict before continuing.', result);
   return result;
@@ -123,7 +130,8 @@ const tokenFlags = ['device', 'token', 'token-stdin', 'token-file', 'owner', 'me
 const commands = {
   init: { flags: [] },
   doctor: { flags: [], run: doctor },
-  reserve: { flags: ['device', 'purpose', 'owner'], requires: ['device', 'purpose'], run: (store, input, config) => {
+  // --owner is required: it keys the saved token, and a shared default label would let one agent pick up another's token.
+  reserve: { flags: ['device', 'purpose', 'owner'], requires: ['device', 'purpose', 'owner'], run: (store, input, config) => {
     // Capped here, not in loadConfig, so a long configured TTL never blocks heartbeat or release of existing leases.
     if (config.idleTimeoutMinutes > config.maxIdleTimeoutMinutes) fail('USAGE', `New leases can last at most ${config.maxIdleTimeoutMinutes} minutes; raise maxIdleTimeoutMinutes in the config for longer.`);
     return store.reserve(input);
@@ -164,7 +172,7 @@ async function main() {
       purpose: flags.purpose, message: flags.message, reason: flags.reason, ifIdleMinutes: flags['if-idle-minutes'],
     };
     for (const key of spec.requires ?? []) {
-      if (key === 'token') input.token = await readToken(flags, config.root, input.device);
+      if (key === 'token') input.token = await readToken(flags, config, input.device);
       if (!input[key]) fail('USAGE', missing[key]);
     }
     const store = new LeaseStore(config);

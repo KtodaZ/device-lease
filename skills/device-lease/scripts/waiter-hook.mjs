@@ -18,8 +18,9 @@ try {
     const notices = [];
     try {
       for (const binding of held) {
-        const { lease, queue } = store.peek(binding.device);
-        if (lease?.owner === binding.owner && queue.length) notices.push(`device-lease: ${waitingNotice(lease, queue)}`);
+        const { lease, tokenHash, queue } = store.peek(binding.device);
+        // Match the exact lease this session reserved, not just its label, so a stale binding stays silent.
+        if (lease && tokenHash === binding.tokenHash && queue.length) notices.push(`device-lease: ${waitingNotice(lease, queue)}`);
       }
     } finally { store.close(); }
     if (notices.length) console.log(JSON.stringify({ hookSpecificOutput: { hookEventName, additionalContext: notices.join('\n') } }));

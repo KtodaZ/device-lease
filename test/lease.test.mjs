@@ -49,7 +49,7 @@ test('aliases share one canonical lease; token works independent of display owne
 
 test('stdin credentials, JSON errors, and no token disclosure', t => {
   const {run, root, env} = fixture(t);
-  const claim = run(['reserve','--device','phone','--purpose','test']);
+  const claim = run(['reserve','--owner','agent-x','--device','phone','--purpose','test']);
   const token = claim.data.token;
   assert.equal(run(['heartbeat','--device','phone','--token-stdin'], {input:token,env:{...env,CLAUDE_CODE_SESSION_ID:'new-session'}}).code, 0);
   assert.equal(run(['heartbeat','--device','phone','--token','wrong']).code, 3);
@@ -60,7 +60,7 @@ test('stdin credentials, JSON errors, and no token disclosure', t => {
   assert.equal(run(['release','--device','phone','--token-stdin','--message=--finished'], {input:token}).code, 0);
   assert.equal(run(['history','--device','phone']).data.handoffs[0].message, '--finished');
   assert.equal(run(['wut']).code, 64);
-  assert.equal(run(['reserve','--device','phone','--purpose','test','--unknown']).code, 64);
+  assert.equal(run(['reserve','--owner','agent-x','--device','phone','--purpose','test','--unknown']).code, 64);
 });
 
 test('TTL boundary, reclaim, and old-token fencing', t => {
@@ -127,8 +127,8 @@ test('release handoffs are atomic and bounded', t => {
 
 test('simultaneous separate processes: exactly one claim succeeds', async t => {
   const {env} = fixture(t);
-  const results = await Promise.all(Array.from({length:8}, () => new Promise((resolve,reject) => {
-    const child = spawn(process.execPath,[cli,'reserve','--device','phone','--purpose','concurrent','--json'],{env});
+  const results = await Promise.all(Array.from({length:8}, (_, i) => new Promise((resolve,reject) => {
+    const child = spawn(process.execPath,[cli,'reserve','--device','phone','--owner',`agent-${i}`,'--purpose','concurrent','--json'],{env});
     let stdout='', stderr=''; child.stdout.on('data',c=>stdout+=c); child.stderr.on('data',c=>stderr+=c);
     child.on('error',reject); child.on('close',code=>{try {resolve({code,data:JSON.parse(stdout),stderr});} catch(e) {reject(new Error(`${e.message}: ${stdout} ${stderr}`));}});
   })));
@@ -160,7 +160,7 @@ test('killed SQLite writer rolls back without deleting another lease', {skip:pro
 test('legacy locks fail closed even if stale; doctor reports them', t => {
   const {root,run}=fixture(t);
   mkdirSync(join(root,'old.lock'),{recursive:true,mode:0o700});
-  assert.equal(run(['reserve','--device','phone','--purpose','test']).data.code,'LEGACY_STATE');
+  assert.equal(run(['reserve','--owner','agent-x','--device','phone','--purpose','test']).data.code,'LEGACY_STATE');
   const doctor=run(['doctor']);
   assert.equal(doctor.code,70); assert.deepEqual(doctor.data.details.legacyLocks,['old.lock']);
 });
@@ -261,7 +261,7 @@ test('database lock contention is distinct from a busy device', {timeout:12_000}
 
 test('explicit stdin token overrides environment and help stays JSON', t => {
   const {run,env}=fixture(t);
-  const claim=run(['reserve','--device','phone','--purpose','test']);
+  const claim=run(['reserve','--owner','agent-x','--device','phone','--purpose','test']);
   assert.equal(run(['heartbeat','--device','phone','--token-stdin'],{input:claim.data.token,env:{...env,DEVICE_LEASE_TOKEN:'stale'}}).code,0);
   assert.equal(run(['--help']).data.state,'help');
 });
@@ -287,7 +287,7 @@ test('restricted SSH adapter allows only lease operations with fixed config', t 
     });
     return {code:child.status,data:JSON.parse(child.stdout)};
   };
-  const claim=run({command:'reserve',device:'phone',purpose:'UI verification; $(touch nope)'});
+  const claim=run({command:'reserve',device:'phone',owner:'ci-agent',purpose:'UI verification; $(touch nope)'});
   assert.equal(claim.code,0);
   assert.equal(run({command:'heartbeat',device:'phone'},claim.data.token).code,0);
   assert.equal(run({command:'release',device:'phone'},claim.data.token).code,0);
@@ -331,7 +331,7 @@ test('wait queue: FIFO waiters, heartbeat notice, and a grace window for the fir
   assert.equal(store.request({device:'phone',owner:'agent-b',purpose:'login test'}).position, 1, 'rerequest keeps its place');
 
   const beat = store.heartbeat({device:'phone',token:a.token});
-  assert.equal(beat.waiters, 2); assert.match(beat.notice, /Someone is waiting for phone \(2 in line; next: "agent-b"\)\. .*release/s);
+  assert.equal(beat.waiters, 2); assert.match(beat.notice, /Someone is waiting for phone \(2 in line\)\. .*release/s);
   assert.ok(!beat.notice.includes('login test'), 'waiter-written purpose stays out of the notice');
   assert.equal(store.heartbeat({device:'tablet',token:other.token}).waiters, 0);
   const status = store.status();
@@ -432,11 +432,11 @@ test('TTL is capped at DEFAULT_MAX_IDLE_MINUTES unless the config raises the cap
   const over = String(DEFAULT_MAX_IDLE_MINUTES + 1), raised = DEFAULT_MAX_IDLE_MINUTES + 30;
   const {root, config, run} = fixture(t);
   const held = run(['reserve','--device','phone','--owner','agent-a','--purpose','short']);
-  assert.equal(run(['reserve','--device','tablet','--purpose','long','--idle-timeout-minutes',over]).code, 64);
+  assert.equal(run(['reserve','--owner','agent-x','--device','tablet','--purpose','long','--idle-timeout-minutes',over]).code, 64);
   assert.equal(run(['heartbeat','--device','phone','--owner','agent-a','--idle-timeout-minutes',String(raised)]).code, 0, 'the cap only applies to new leases');
   assert.equal(held.code, 0);
   writeFileSync(config, JSON.stringify({root, maxIdleTimeoutMinutes: raised}));
-  assert.equal(run(['reserve','--device','phone','--purpose','long','--idle-timeout-minutes',String(raised)]).data.lease.ttlMs, raised * MINUTE);
+  assert.equal(run(['reserve','--owner','agent-x','--device','phone','--purpose','long','--idle-timeout-minutes',String(raised)]).data.lease.ttlMs, raised * MINUTE);
   writeFileSync(config, JSON.stringify({root, hooks: {'on-reserve': 'true'}}));
   assert.equal(run(['status']).data.code, 'CONFIG');
 });
@@ -513,7 +513,7 @@ test('waiter hook tells only the holding agent session that someone is waiting',
   run(['request','--device','phone','--owner','agent-b','--purpose','login test'], {env:{...env, CODEX_THREAD_ID:'session-b'}});
   const notice = JSON.parse(ask('session-a')).hookSpecificOutput;
   assert.equal(notice.hookEventName, 'PreToolUse');
-  assert.match(notice.additionalContext, /^device-lease: Someone is waiting for emulator-5554 \(1 in line; next: "agent-b"\)\..*release --device emulator-5554 --owner "agent-a"/s);
+  assert.match(notice.additionalContext, /^device-lease: Someone is waiting for emulator-5554 \(1 in line\)\..*release --device emulator-5554 --owner "agent-a"/s);
   assert.equal(ask('session-b'), '');
   run(['release','--device','phone','--owner','agent-a']);
   assert.equal(ask('session-a'), '');
@@ -547,4 +547,48 @@ test('peek reads without a write lock and skips lapsed waiters', t => {
   writer.exec('ROLLBACK');
   advance(WAITER_TTL_MS);
   assert.deepEqual(store.peek('phone').queue, []);
+});
+
+test('a waiter whose request is about to expire still gets its full grace window', t => {
+  const {store, advance} = storeFixture(t, {idleTimeoutMinutes: 60});
+  const a = store.reserve({device:'phone',owner:'agent-a',purpose:'capture'});
+  store.request({device:'phone',owner:'agent-b',purpose:'next'});
+  advance(WAITER_TTL_MS - 1_000);
+  store.heartbeat({device:'phone',token:a.token});
+  store.release({device:'phone',token:a.token});
+  advance(PRIORITY_GRACE_MS - 1_000);
+  assert.throws(() => store.reserve({device:'phone',owner:'agent-c',purpose:'jump'}), e => e.code === 'BUSY' && e.details.queuedFor.owner === 'agent-b');
+  assert.equal(store.reserve({device:'phone',owner:'agent-b',purpose:'next'}).lease.owner, 'agent-b');
+});
+
+test('owner-label token lookup refuses another agent session and survives a stale holder cleaning up', {skip:process.platform==='win32'}, t => {
+  const {run, root, env} = fixture(t);
+  const inSession = id => ({env:{...env, CLAUDE_CODE_SESSION_ID:id}});
+  const first = run(['reserve','--device','phone','--owner','agent-a','--purpose','capture'], inSession('s1'));
+  assert.equal(run(['heartbeat','--device','phone','--owner','agent-a'], inSession('s2')).data.code, 'USAGE');
+  assert.equal(run(['heartbeat','--device','phone','--owner','agent-a'], inSession('s1')).code, 0);
+  assert.equal(run(['heartbeat','--device','phone','--owner','agent-a']).code, 0, 'no session on either side is allowed');
+
+  // The first lease lapses and the same label takes the device again: a new generation of token files.
+  const store = new LeaseStore({root});
+  store.db.prepare('UPDATE leases SET expires_at=0 WHERE device=?').run('emulator-5554'); store.close();
+  const second = run(['reserve','--device','phone','--owner','agent-a','--purpose','again'], inSession('s1'));
+  assert.equal(second.code, 0); assert.notEqual(second.data.tokenFile, first.data.tokenFile);
+  assert.equal(run(['release','--device','phone','--token-stdin'], {input:first.data.token}).data.code, 'LEASE_LOST');
+  assert.ok(existsSync(second.data.tokenFile), 'the stale holder must not remove the newer lease\'s token');
+  assert.equal(run(['heartbeat','--device','phone','--owner','agent-a'], inSession('s1')).code, 0);
+  assert.equal(run(['release','--device','phone','--owner','agent-a'], inSession('s1')).code, 0);
+  assert.ok(!existsSync(second.data.tokenFile));
+});
+
+test('a hook that leaves a background process running does not hold up the CLI', {skip:process.platform==='win32', timeout:30_000}, t => {
+  const {root, config, run} = fixture(t);
+  writeFileSync(config, JSON.stringify({root, hookTimeoutSeconds: 20, hooks: {
+    released: `"${process.execPath}" -e "setTimeout(() => {}, 15000)" & exit 0`,
+  }}));
+  const claim = run(['reserve','--device','camera','--owner','agent-a','--purpose','capture']);
+  const started = Date.now();
+  const released = run(['release','--device','camera','--token-stdin'], {input:claim.data.token});
+  assert.equal(released.code, 0); assert.doesNotMatch(released.stderr, /hook failed/);
+  assert.ok(Date.now() - started < 10_000, `took ${Date.now() - started}ms`);
 });
